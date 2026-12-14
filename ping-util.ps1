@@ -62,12 +62,69 @@ function Format-Cell($w,$metric,$now) {
 function Get-Shade($v) {
     if ($v -ge 150) {91} elseif ($v -ge 80) {'38;5;208'} elseif ($v -ge 30) {93} else {92}
 }
+function Show-Graph($s,$index,$total) {
+    $cols=[Math]::Clamp([int][Math]::Floor(($width-14)/2),1,30)
+    $values=$s.Recent.ToArray()
+    $n=[Math]::Min($cols,$values.Length)
+    "`n$($s.Name)   [$index/$total]   [n] next host"
+    if ($s.Error) { $s.Error }
+    if (!$n) { 'Waiting for completed probes'; return }
+    $offset=$values.Length-$n
+    $peak=-1.0
+    for ($i=$offset; $i -lt $values.Length; $i++) { $peak=[Math]::Max($peak,$values[$i]) }
+    $peakLabel=if ($peak -lt 0) {'-'} else {'{0:F2} ms' -f $peak}
+    $latest=if ($values[-1] -lt 0) {'LOSS'} else {'{0:F2} ms' -f $values[-1]}
+    $lost=0
+    for ($i=$offset; $i -lt $values.Length; $i++) { if ($values[$i] -lt 0) { $lost++ } }
+    "`nNow $latest    Peak $peakLabel    Loss $lost/$n`n"
+    # Four interpolated dot columns per probe. Break the trace at losses.
+    $dots='⠀ ⢀ ⢠ ⢰ ⢸ ⡀ ⣀ ⣠ ⣰ ⣸ ⡄ ⣄ ⣤ ⣴ ⣼ ⡆ ⣆ ⣦ ⣶ ⣾ ⡇ ⣇ ⣧ ⣷ ⣿'.Split(' ')
+    $heights=[int[]]::new(4*$n)
+    for ($i=$offset; $i -lt $values.Length; $i++) {
+        $v=$values[$i]
+        $y=1+[Math]::Floor(35*$v/($v+80)+0.5)
+        if ($i -eq $offset -or $values[$i-1] -lt 0 -or $v -lt 0) { $base=$y }
+        for ($x=1; $x -le 4; $x++) {
+            $heights[4*($i-$offset)+$x-1]=[Math]::Floor($base+($y-$base)*$x/4+0.5)
+        }
+        $base=$y
+    }
+    for ($r=9; $r -ge 0; $r--) {
+        $line=''
+        for ($i=$offset; $i -lt $values.Length; $i++) {
+            $v=$values[$i]
+            $bar=''
+            if ($v -lt 0) { $bar='┃┃' }
+            else {
+                for ($x=0; $x -lt 4; $x+=2) {
+                    $pos=4*($i-$offset)+$x
+                    $a=[Math]::Clamp($heights[$pos]-4*$r,0,4)
+                    $b=[Math]::Clamp($heights[$pos+1]-4*$r,0,4)
+                    if ($a+$b) { $bar+=$dots[5*$a+$b] } else { $bar+=' ' }
+                }
+            }
+            if ($colors -and $bar -ne '  ') {
+                $color=if ($v -lt 0) {91} else {Get-Shade $v}
+                $bar="`e[${color}m$bar`e[0m"
+            }
+            $line+=$bar
+        }
+        $line
+    }
+    "`nOldest → newest    ┃┃ loss"
+}
 function Show-Dashboard([long]$now) {
     $lines=[Collections.Generic.List[string]]::new()
-    $lines.Add("PING UTIL   $IntervalMs ms interval   $TimeoutMs ms timeout   $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))   [q] quit")
+    $view=if ($graphs) {"stats"} else {"graph"}
+    $lines.Add("PING UTIL  ${IntervalMs}ms interval  ${TimeoutMs}ms timeout  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))   [g] $view   [q] quit")
+    if ($graphs) {
+        if ($screen) { [Console]::Write("`e[H`e[J") }
+        [Console]::WriteLine($lines[0])
+        [Console]::WriteLine(((Show-Graph $states[$selected] ($selected+1) $states.Count) -join "`n"))
+        return
+    }
     $lines.Add("... collecting   - insufficient data   min/max in ms since start`n")
     $heading='HOST'.PadRight($nameWidth)+'  STATE   LAST ms  RUN/WORST   PROBES      MIN      MAX'
-    if ($width -ge $nameWidth+77) { $heading+='   RECENT' }
     $lines.Add($heading)
     foreach ($s in $states) {
         $name=$s.Name.PadRight($nameWidth)
@@ -76,7 +133,6 @@ function Show-Dashboard([long]$now) {
         $last=if ($s.Last -lt 0) {'        -'} else {'{0,9:F2}' -f $s.Last}
         if ($colors -and $s.Last -ge 0) { $last="`e[$(Get-Shade $s.Last)m$last`e[0m" }
         $row='{0}  {1,-5} {2} {3,10} {4,8} {5,8:F2} {6,8:F2}' -f $name,$state,$last,"$($s.Run)/$($s.Worst)",$s.Windows[5].Total,$s.Min,$s.Max
-        if ($width -ge $nameWidth+77) { $row+="   $($s.Graph)" }
         $lines.Add($row)
     }
     $columns=[Math]::Max(1,[int][Math]::Floor(($width-$nameWidth-2)/8))
@@ -99,15 +155,17 @@ function Show-Dashboard([long]$now) {
 
 $labels='10s','1m','5m','15m','1h','Session'
 $nameWidth=15
-$states=foreach ($target in $Targets) {
+$selected=0
+$graphs=$false
+$states=@(foreach ($target in $Targets) {
     $address=[ipaddress]::Parse($target)
     $nameWidth=[Math]::Max($nameWidth,$target.Length)
     @{
         Name=$target; Address=$address; Pending=[Collections.Generic.Queue[object]]::new()
         Windows=@(foreach ($ms in 10000,60000,300000,900000,3600000,0) { [PingWindow]::new($ms) })
-        Run=0; Worst=0; Last=-1; Graph=''; Min='-'; Max='-'; Error=''
+        Run=0; Worst=0; Last=-1; Recent=[Collections.Generic.Queue[double]]::new(); Min='-'; Max='-'; Error=''
     }
-}
+})
 $screen=![Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal
 $colors=$screen -and !$env:NO_COLOR
 $width=if ($screen) { [Console]::WindowWidth } else {100}
@@ -116,7 +174,12 @@ $sendAt=$refreshAt=0
 try {
     if ($screen) { [Console]::Write("`e[?1049h`e[?25l") }
     while ($true) {
-        if (![Console]::IsInputRedirected -and [Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Q') { break }
+        if (![Console]::IsInputRedirected -and [Console]::KeyAvailable) {
+            $key=[Console]::ReadKey($true).Key
+            if ($key -eq 'Q') { break }
+            if ($key -eq 'G') { $graphs=!$graphs; $refreshAt=0 }
+            if ($key -eq 'N') { $selected=($selected+1)%$states.Count; $graphs=$true; $refreshAt=0 }
+        }
         $now=$clock.ElapsedMilliseconds
         $send=$now -ge $sendAt
         if ($send) { $sendAt+=$IntervalMs; if ($sendAt -le $now) { $sendAt=$now+$IntervalMs } }
@@ -140,12 +203,12 @@ try {
                     if (!$s.Windows[5].Good -or $v -lt $s.Min) { $s.Min=$v }
                     if (!$s.Windows[5].Good -or $v -gt $s.Max) { $s.Max=$v }
                     $s.Run=0
-                    $bar='._-=+*#@'[[Math]::Min(7,[int][Math]::Floor($v/20))]
                 } else {
-                    $bar='x'; $s.Run++; $s.Worst=[Math]::Max($s.Worst,$s.Run)
+                    $s.Run++; $s.Worst=[Math]::Max($s.Worst,$s.Run)
                 }
                 $s.Last=$v
-                $s.Graph=($s.Graph+$bar) -replace '^.(?=.{16}$)',''
+                if ($s.Recent.Count -eq 30) { [void]$s.Recent.Dequeue() }
+                $s.Recent.Enqueue($v)
                 $sample=@{At=$p.At; Rtt=[double]$v}
                 foreach ($w in $s.Windows) { $w.Add($sample) }
             }
