@@ -38,14 +38,14 @@ cleanup() {
     fi
     exec 3>&-
     wait "$renderer" 2>/dev/null
-    if (( tty )); then printf '\033[0m\033[?25h\033[?1049l'; fi
+    if (( tty && ! ${saved:-0} )); then printf '\033[0m\033[?25h\033[?1049l'; fi
 }
 
 # One event stream keeps all hosts on the same refresh clock.
 exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
-    selected=1
+    rows=24; graphs=1
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
     split("10 60 300 900 3600",span)
@@ -114,83 +114,103 @@ function cell(h,j,m,    n,v) {
     v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
-# Render a separate view so adding hosts never squeezes the graph.
-function chart(h,    cols,n,i,v,top,dots,r,line,values,bar,good,x,y,a,b,heights,base) {
-    cols=int((width-14)/2)
+# One common scale for the visible probes of all destinations.
+function charts(    h,i,n,v,peak,room) {
+    room=int((rows-3)/hosts)
+    compact=room<3
+    cols=int((width-(compact?namewidth+3:13))/2)
     if(cols>30) cols=30
     if(cols<1) cols=1
+    height=room-2-(room>=4)-(room>=13)-(room>=14)
+    if(height>8) height=8
+    if(height<1) height=1
+    for(h=1;h<=hosts;h++) {
+        n=count[h]<cols?count[h]:cols
+        for(i=1;i<=n;i++) {
+            v=recent[h,(count[h]-n+i)%30]
+            if(v>peak) peak=v
+        }
+    }
+    step=peak>0?0.01:1
+    while(step*height*10<peak) step*=10
+    if(step*height<peak) step*=(2*step*height>=peak?2:3*step*height>=peak?3:5*step*height>=peak?5:10)
+    for(h=1;h<=hosts;h++) chart(h,room)
+    frame=frame "            # latency   . reply   X loss" "\n"
+}
+function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
     n=count[h]<cols?count[h]:cols
-    printf "\n%s%s%s   [%d/%d]   [n] next host\n",cyan,ip[h],reset,h,hosts
-    if(error[h] || diagnostic[h]) print red error[h] diagnostic[h] reset
-    if(!n) { print "Waiting for completed probes"; return }
+    if(room>=13) frame=frame "\n"
+    frame=frame sprintf("%s%-*s%s  ",cyan,namewidth,ip[h],reset)
+    if(error[h] || diagnostic[h]) { frame=frame red error[h] diagnostic[h] reset "\n"; return }
+    if(!n) { frame=frame "Waiting for probes" "\n"; return }
     for(i=1;i<=n;i++) {
         v=recent[h,(count[h]-n+i)%30]
         values[i]=v
         if(v>=0) good++
         if(v>top) top=v
     }
-    v=values[n]
-    printf "\nNow %s%s%s    Peak %s    Loss %d/%d\n\n", shade(v),(v<0?"LOSS":sprintf("%.2f ms",v)),reset,(good?sprintf("%.2f ms",top):"-"),n-good,n
-    # Braille cells contain two columns, each filled from 0 to 4 dots.
-    split("⠀ ⢀ ⢠ ⢰ ⢸ ⡀ ⣀ ⣠ ⣰ ⣸ ⡄ ⣄ ⣤ ⣴ ⣼ ⡆ ⣆ ⣦ ⣶ ⣾ ⡇ ⣇ ⣧ ⣷ ⣿",dots," ")
-    for(i=1;i<=n;i++) {
-        v=values[i]
-        y=1+int(35*v/(v+80)+0.5)
-        if(i==1 || values[i-1]<0 || v<0) base=y
-        for(x=1;x<=4;x++) heights[i,x]=int(base+(y-base)*x/4+0.5)
-        base=y
+    if(!compact) {
+        if(room>=14) frame=frame "\n"
+        frame=frame sprintf("RTT (ms)   Peak %s   %d probes%s\n",good?sprintf("%.2f ms",top):"-",n,(width>namewidth+57?", newest at right":""))
     }
-    for(r=9;r>=0;r--) {
-        line=""
+    for(r=compact?0:height;r>=0;r--) {
+        line=compact?"":sprintf("%9.2f | ",step*r)
         for(i=1;i<=n;i++) {
             v=values[i]
-            bar=""
-            if(v<0) bar="┃┃"
-            else for(x=1;x<=4;x+=2) {
-                a=heights[i,x]-4*r
-                b=heights[i,x+1]-4*r
-                a=a<0?0:(a>4?4:a)
-                b=b<0?0:(b>4?4:b)
-                bar=bar (a+b?dots[1+a*5+b]:" ")
-            }
-            line=line (bar=="  "?bar:shade(v) bar reset)
+            bar=r==0?(v<0?"X":"."):(v>(r-1)*step?"#":" ")
+            line=line (bar==" "?" ":shade(v) bar reset) " "
         }
-        print line
+        frame=frame line "\n"
     }
-    print "\nOldest → newest    ┃┃ loss"
+    if(room>=4) {
+        frame=frame sprintf("Latest (ms):")
+        k=int((width-13)/10)
+        if(k>6) k=6
+        for(i=n>k?n-k+1:1;i<=n;i++) frame=frame sprintf("%10s",values[i]<0?"LOSS":sprintf("%.2f",values[i]))
+        frame=frame "\n"
+    }
 }
 function draw(    h,j,v,state,c,cols,start,m) {
-    if(tty) printf "\033[H\033[J"
-    printf "%sPING UTIL%s  %gms interval  %gms timeout  %02d:%02d:%02d   [g] %s   [q] quit\n",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60,(graphs?"stats":"graph")
-    if(graphs) { chart(selected); fflush(); return }
-    print "... collecting   - insufficient data   min/max in ms since start\n"
-    printf "%-*s  %-5s %9s %11s %8s",namewidth,"HOST","STATE","LAST ms","RUN/WORST","PROBES"
-    if(width>=namewidth+57) printf " %8s %8s","MIN","MAX"
-    print ""
+    frame=""
+    heading=sprintf("%sPING UTIL%s  %gms interval  %gms timeout  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
+    if(graphs) {
+        charts()
+        return
+    }
+    frame=frame "... collecting   - insufficient data   min/max in ms since start\n" "\n"
+    frame=frame sprintf("%-*s  %-5s %9s %11s %8s",namewidth,"HOST","STATE","LAST ms","RUN/WORST","PROBES")
+    if(width>=namewidth+57) frame=frame sprintf(" %8s %8s","MIN","MAX")
+    frame=frame "\n"
     for(h=1;h<=hosts;h++) {
-        printf "%-*s  ",namewidth,ip[h]
-        if(error[h]) { print red "ERROR " reset error[h]; continue }
-        if(diagnostic[h]) { print yellow "WARN  " reset diagnostic[h]; continue }
+        frame=frame sprintf("%-*s  ",namewidth,ip[h])
+        if(error[h]) { frame=frame red "ERROR " reset error[h] "\n"; continue }
+        if(diagnostic[h]) { frame=frame yellow "WARN  " reset diagnostic[h] "\n"; continue }
         v=last[h]
         state=!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
         c=!count[h]?cyan:run[h]>=5?red:run[h]?yellow:green
-        printf "%s%-5s%s %s%9s%s %11s %8d",c,state,reset,shade(v),(!count[h]||v<0?"-":sprintf("%.2f",v)),reset,(run[h]+0) "/" (worst[h]+0),count[h]
-        if(width>=namewidth+57) printf " %8s %8s",prev[h]?sprintf("%.2f",low[h]):"-",prev[h]?sprintf("%.2f",peak[h]):"-"
-        print ""
+        frame=frame sprintf("%s%-5s%s %s%9s%s %11s %8d",c,state,reset,shade(v),(!count[h]||v<0?"-":sprintf("%.2f",v)),reset,(run[h]+0) "/" (worst[h]+0),count[h])
+        if(width>=namewidth+57) frame=frame sprintf(" %8s %8s",prev[h]?sprintf("%.2f",low[h]):"-",prev[h]?sprintf("%.2f",peak[h]):"-")
+        frame=frame "\n"
     }
     cols=int((width-namewidth-2)/8)
     if(cols<1) cols=1
     for(m=1;m<=3;m++) for(start=1;start<=6;start+=cols) {
-        printf "\n%-*s ",namewidth,(m==1?"PACKET LOSS":m==2?"AVG RTT ms":"JITTER ms")
-        for(j=start;j<=6 && j<start+cols;j++) printf "%8s",labels[j]
-        print ""
+        frame=frame sprintf("\n%-*s ",namewidth,(m==1?"PACKET LOSS":m==2?"AVG RTT ms":"JITTER ms"))
+        for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%8s",labels[j])
+        frame=frame "\n"
         for(h=1;h<=hosts;h++) {
-            printf "%-*s ",namewidth,ip[h]
-            for(j=start;j<=6 && j<start+cols;j++) printf "%s",cell(h,j,m)
-            print ""
+            frame=frame sprintf("%-*s ",namewidth,ip[h])
+            for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%s",cell(h,j,m))
+            frame=frame "\n"
         }
     }
-    if(tty) printf "\033[J"
+
+}
+# Keep only the last displayed frame. Measurements continue while it is frozen.
+function show(    keys) {
+    keys=paused?"PAUSED  [p] resume  [q] quit":"[g] " (graphs?"stats":"graph") "  [p] pause  [q] quit"
+    if(tty) printf "\033[H\033[J"
+    printf "%s  %s\n%s",heading,keys,frame
     fflush()
 }
 # Map 16-bit sequence numbers into the epoch nearest the latest probe.
@@ -215,13 +235,19 @@ function flushhost(h,now,    k) {
         delete reply[k]; delete sent[k]; first[h]++
     }
 }
-$1=="g" { graphs=!graphs; next }
-$1=="n" { selected=selected%hosts+1; graphs=1; next }
+$1=="g" { if(!paused) graphs=!graphs; next }
+$1=="p" { paused=!paused; if(paused) show(); next }
+$1=="q" {
+    if(tty) printf "\033[0m\033[?25h\033[?1049l%s\n%s",heading,frame
+    fflush(); next
+}
+$1=="size" { if($2>0) width=$2; if($3>0) rows=$3; next }
 $1=="tick" {
     if(!began) began=$2
     elapsed=$2-began
     for(i=1;i<=hosts;i++) { if(!error[i]) flushhost(i,$2); expire(i,$2) }
-    draw(); next
+    if(!paused) { draw(); show() }
+    next
 }
 $2=="ping:" {
     diagnostic[$1]=substr($0,length($1)+2)
@@ -241,7 +267,10 @@ match($0,/icmp_seq=[0-9]+/) {
 }
 ')
 renderer=$!
+resize() { printf 'size %s %s\n' "$(tput cols 2>/dev/null || echo 100)" "$(tput lines 2>/dev/null || echo 24)" >&3; }
 trap cleanup EXIT
+trap resize WINCH
+resize
 trap 'exit 0' INT TERM HUP
 if (( tty )); then printf '\033[?1049h\033[?25l'; fi
 id=0
@@ -256,8 +285,8 @@ while :; do
     printf 'tick %s\n' "$EPOCHREALTIME" >&3 || exit 1
     if IFS= read -rsn1 -t 0.5 key; then
         case ${key,,} in
-            q) break ;;
-            g|n) printf '%s\n' "${key,,}" >&3 ;;
+            q) printf 'q\n' >&3; saved=1; break ;;
+            g|p) printf '%s\n' "${key,,}" >&3 ;;
         esac
     elif (( $? == 1 )); then
         sleep 0.5

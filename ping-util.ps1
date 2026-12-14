@@ -62,66 +62,75 @@ function Format-Cell($w,$metric,$now) {
 function Get-Shade($v) {
     if ($v -ge 150) {91} elseif ($v -ge 80) {'38;5;208'} elseif ($v -ge 30) {93} else {92}
 }
-function Show-Graph($s,$index,$total) {
-    $cols=[Math]::Clamp([int][Math]::Floor(($width-14)/2),1,30)
+function Show-Graph($s,$room,$height,$step,$cols) {
+    $name=$s.Name.PadRight($nameWidth)
+    if ($colors) { $name="`e[96m$name`e[0m" }
+    if ($room -ge 13) { '' }
+    if ($s.Error) { "$name  ERROR $($s.Error)"; return }
     $values=$s.Recent.ToArray()
     $n=[Math]::Min($cols,$values.Length)
-    "`n$($s.Name)   [$index/$total]   [n] next host"
-    if ($s.Error) { $s.Error }
-    if (!$n) { 'Waiting for completed probes'; return }
+    if (!$n) { "$name  Waiting for probes"; return }
     $offset=$values.Length-$n
     $peak=-1.0
     for ($i=$offset; $i -lt $values.Length; $i++) { $peak=[Math]::Max($peak,$values[$i]) }
     $peakLabel=if ($peak -lt 0) {'-'} else {'{0:F2} ms' -f $peak}
-    $latest=if ($values[-1] -lt 0) {'LOSS'} else {'{0:F2} ms' -f $values[-1]}
-    $lost=0
-    for ($i=$offset; $i -lt $values.Length; $i++) { if ($values[$i] -lt 0) { $lost++ } }
-    "`nNow $latest    Peak $peakLabel    Loss $lost/$n`n"
-    # Four interpolated dot columns per probe. Break the trace at losses.
-    $dots='⠀ ⢀ ⢠ ⢰ ⢸ ⡀ ⣀ ⣠ ⣰ ⣸ ⡄ ⣄ ⣤ ⣴ ⣼ ⡆ ⣆ ⣦ ⣶ ⣾ ⡇ ⣇ ⣧ ⣷ ⣿'.Split(' ')
-    $heights=[int[]]::new(4*$n)
-    for ($i=$offset; $i -lt $values.Length; $i++) {
-        $v=$values[$i]
-        $y=1+[Math]::Floor(35*$v/($v+80)+0.5)
-        if ($i -eq $offset -or $values[$i-1] -lt 0 -or $v -lt 0) { $base=$y }
-        for ($x=1; $x -le 4; $x++) {
-            $heights[4*($i-$offset)+$x-1]=[Math]::Floor($base+($y-$base)*$x/4+0.5)
-        }
-        $base=$y
+    if ($room -ge 3) {
+        $prefix=if ($room -ge 14) { "$name`n" } else { "$name  " }
+        $hint=if ($width -gt $nameWidth+57) { ', newest at right' } else { '' }
+        "${prefix}RTT (ms)   Peak $peakLabel   $n probes$hint"
     }
-    for ($r=9; $r -ge 0; $r--) {
-        $line=''
+    for ($r=$height; $r -ge 0; $r--) {
+        $line=if ($room -lt 3) { "$name  " } else { '{0,9:F2} | ' -f ($step*$r) }
         for ($i=$offset; $i -lt $values.Length; $i++) {
             $v=$values[$i]
-            $bar=''
-            if ($v -lt 0) { $bar='┃┃' }
-            else {
-                for ($x=0; $x -lt 4; $x+=2) {
-                    $pos=4*($i-$offset)+$x
-                    $a=[Math]::Clamp($heights[$pos]-4*$r,0,4)
-                    $b=[Math]::Clamp($heights[$pos+1]-4*$r,0,4)
-                    if ($a+$b) { $bar+=$dots[5*$a+$b] } else { $bar+=' ' }
-                }
-            }
-            if ($colors -and $bar -ne '  ') {
+            $bar=if (!$r) {
+                if ($v -lt 0) {'X'} else {'.'}
+            } elseif ($v -gt ($r-1)*$step) {'#'} else {' '}
+            if ($colors -and $bar -ne ' ') {
                 $color=if ($v -lt 0) {91} else {Get-Shade $v}
                 $bar="`e[${color}m$bar`e[0m"
             }
-            $line+=$bar
+            $line+="$bar "
         }
         $line
     }
-    "`nOldest → newest    ┃┃ loss"
+    if ($room -ge 4) {
+        $k=[Math]::Clamp([int][Math]::Floor(($width-13)/10),0,6)
+        $line='Latest (ms):'
+        for ($i=[Math]::Max($offset,$values.Length-$k); $i -lt $values.Length; $i++) {
+            $line+=if ($values[$i] -lt 0) {'      LOSS'} else {'{0,10:F2}' -f $values[$i]}
+        }
+        $line
+    }
 }
-function Show-Dashboard([long]$now) {
+function Get-Dashboard([long]$now) {
     $lines=[Collections.Generic.List[string]]::new()
-    $view=if ($graphs) {"stats"} else {"graph"}
-    $lines.Add("PING UTIL  ${IntervalMs}ms interval  ${TimeoutMs}ms timeout  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))   [g] $view   [q] quit")
     if ($graphs) {
-        if ($screen) { [Console]::Write("`e[H`e[J") }
-        [Console]::WriteLine($lines[0])
-        [Console]::WriteLine(((Show-Graph $states[$selected] ($selected+1) $states.Count) -join "`n"))
-        return
+        $rows=if ($screen) { [Console]::WindowHeight } else {24}
+        $room=[int][Math]::Floor(($rows-3)/$states.Count)
+        $prefix=if ($room -lt 3) { $nameWidth+3 } else {13}
+        $cols=[Math]::Clamp([int][Math]::Floor(($width-$prefix)/2),1,30)
+        $height=[Math]::Clamp($room-2-[int]($room -ge 4)-[int]($room -ge 13)-[int]($room -ge 14),0,8)
+        # Use one scale across hosts so equal RTTs draw equal bars.
+        $peak=0.0
+        foreach ($s in $states) {
+            $values=$s.Recent.ToArray()
+            for ($i=[Math]::Max(0,$values.Length-$cols); $i -lt $values.Length; $i++) {
+                $peak=[Math]::Max($peak,$values[$i])
+            }
+        }
+        $step=if ($peak -gt 0) {0.01} else {1.0}
+        if ($height) {
+            while ($step*$height*10 -lt $peak) { $step*=10 }
+            foreach ($factor in 1,2,3,5,10) {
+                if ($step*$height*$factor -ge $peak) { $step*=$factor; break }
+            }
+        }
+        foreach ($s in $states) {
+            foreach ($line in (Show-Graph $s $room $height $step $cols)) { $lines.Add($line) }
+        }
+        $lines.Add('            # latency   . reply   X loss')
+        return ($lines -join "`n")
     }
     $lines.Add("... collecting   - insufficient data   min/max in ms since start`n")
     $heading='HOST'.PadRight($nameWidth)+'  STATE   LAST ms  RUN/WORST   PROBES      MIN      MAX'
@@ -149,14 +158,12 @@ function Show-Dashboard([long]$now) {
             }
         }
     }
-    if ($screen) { [Console]::Write("`e[H`e[J") }
-    [Console]::WriteLine(($lines -join "`n"))
+    return ($lines -join "`n")
 }
 
 $labels='10s','1m','5m','15m','1h','Session'
 $nameWidth=15
-$selected=0
-$graphs=$false
+$graphs=$true
 $states=@(foreach ($target in $Targets) {
     $address=[ipaddress]::Parse($target)
     $nameWidth=[Math]::Max($nameWidth,$target.Length)
@@ -171,14 +178,21 @@ $colors=$screen -and !$env:NO_COLOR
 $width=if ($screen) { [Console]::WindowWidth } else {100}
 $clock=[Diagnostics.Stopwatch]::StartNew()
 $sendAt=$refreshAt=0
+$paused=$keepFrame=$false
+$frame=$heading=''
 try {
     if ($screen) { [Console]::Write("`e[?1049h`e[?25l") }
     while ($true) {
         if (![Console]::IsInputRedirected -and [Console]::KeyAvailable) {
             $key=[Console]::ReadKey($true).Key
-            if ($key -eq 'Q') { break }
-            if ($key -eq 'G') { $graphs=!$graphs; $refreshAt=0 }
-            if ($key -eq 'N') { $selected=($selected+1)%$states.Count; $graphs=$true; $refreshAt=0 }
+            if ($key -eq 'Q') { $keepFrame=$true; break }
+            if ($key -eq 'P') {
+                $paused=!$paused
+                if ($paused) {
+                    [Console]::WriteLine("`e[H`e[J$heading  PAUSED  [p] resume  [q] quit`n$frame")
+                } else { $refreshAt=0 }
+            }
+            if (!$paused -and $key -eq 'G') { $graphs=!$graphs; $refreshAt=0 }
         }
         $now=$clock.ElapsedMilliseconds
         $send=$now -ge $sendAt
@@ -215,12 +229,20 @@ try {
         }
         if ($now -ge $refreshAt) {
             foreach ($s in $states) { foreach ($w in $s.Windows) { $w.Expire($now) } }
-            Show-Dashboard $now
+            if ($screen) { $width=[Console]::WindowWidth }
+            if (!$paused) {
+                $view=if ($graphs) {"stats"} else {"graph"}
+                $heading="PING UTIL  ${IntervalMs}ms interval  ${TimeoutMs}ms timeout  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
+                $frame=Get-Dashboard $now
+                if ($screen) { [Console]::Write("`e[H`e[J") }
+                [Console]::WriteLine("$heading  [g] $view  [p] pause  [q] quit`n$frame")
+            }
             $refreshAt=$now+500
         }
         [Threading.Thread]::Sleep([int][Math]::Clamp([long]($sendAt-$clock.ElapsedMilliseconds),[long]1,[long]10))
     }
 } finally {
     if ($screen) { [Console]::Write("`e[0m`e[?25h`e[?1049l") }
+    if ($keepFrame -and $frame) { [Console]::WriteLine("$heading`n$frame") }
     foreach ($s in $states) { foreach ($p in $s.Pending) { $p.Client.Dispose() } }
 }
