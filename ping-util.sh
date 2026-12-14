@@ -51,21 +51,33 @@ BEGIN {
     split("10s 1m 5m 15m 1h Session",labels)
     namewidth=15
     for(i=1;i<=hosts;i++) if(length(ip[i])>namewidth) namewidth=length(ip[i])
-    wide=(width>=namewidth+61)
     if(tty && !plain) {
         green="\033[92m"; yellow="\033[93m"; orange="\033[38;5;208m"
         red="\033[91m"; cyan="\033[96m"; reset="\033[0m"
     }
 }
 function shade(v) { return v<0 || v>=150 ? red : v>=80 ? orange : v>=30 ? yellow : green }
-function record(h,v,t,    n,j,bar) {
+function record(h,v,t,    n,j,bar,d) {
     n=++count[h]
     stamp[h,n]=t
-    missing[h,n]=(v<0)
+    rtt[h,n]=v
+    if(v>=0) {
+        if(!prev[h] || v<low[h]) low[h]=v
+        if(v>peak[h]) peak[h]=v
+        d=v-prior[h]
+        if(d<0) d=-d
+        # Store each change on its earlier sample so both ends must be in range.
+        if(prev[h]>removed[h,5]) change[h,prev[h]]=d
+    }
     for(j=1;j<=6;j++) {
         total[h,j]++
         lost[h,j]+=(v<0)
+        if(v>=0) {
+            sum[h,j]+=v
+            if(prev[h]>removed[h,j]) variation[h,j]+=d
+        }
     }
+    if(v>=0) { prior[h]=v; prev[h]=n }
     last[h]=v
     run[h]=(v<0 ? run[h]+1 : 0)
     if(run[h]>worst[h]) worst[h]=run[h]
@@ -76,10 +88,14 @@ function record(h,v,t,    n,j,bar) {
 function expire(h,now,    j,n) {
     for(j=1;j<=5;j++) {
         n=removed[h,j]+1
-        while(n<=count[h] && stamp[h,n]<=now-span[j]) {
-            lost[h,j]-=missing[h,n]
+        while(n<=count[h] && stamp[h,n]<=now-span[j]+0.0000005) {
+            if(rtt[h,n]<0) lost[h,j]--
+            else {
+                sum[h,j]-=rtt[h,n]
+                variation[h,j]-=change[h,n]
+            }
             total[h,j]--
-            if(j==5) { delete stamp[h,n]; delete missing[h,n] }
+            if(j==5) { delete stamp[h,n]; delete rtt[h,n]; delete change[h,n] }
             removed[h,j]=n++
         }
     }
@@ -90,11 +106,21 @@ function percent(h,j,    v,c) {
     c=v>5?red:v>1?orange:v>0?yellow:green
     return c sprintf("%7.2f%%",v) reset
 }
-function draw(    h,j,v,state,c,cols,start) {
+function cell(h,j,m,    n,v) {
+    if(j<6 && elapsed<span[j]) return "     ..."
+    if(m==1) return percent(h,j)
+    n=total[h,j]-lost[h,j]
+    if(n<1 || (m==3 && n<2)) return "       -"
+    v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
+    return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
+}
+function draw(    h,j,v,state,c,cols,start,m) {
     if(tty) printf "\033[H\033[J"
-    printf "%sPING UTIL%s   %g ms interval   %g ms timeout   [q] quit\n\n",cyan,reset,interval*1000,timeout*1000
+    printf "%sPING UTIL%s   %g ms interval   %g ms timeout   %02d:%02d:%02d   [q] quit\n",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60
+    print "... collecting   - insufficient data   min/max in ms since start\n"
     printf "%-*s  %-5s %9s %11s %8s",namewidth,"HOST","STATE","LAST ms","RUN/WORST","PROBES"
-    if(wide) printf "   RECENT"
+    if(width>=namewidth+57) printf " %8s %8s","MIN","MAX"
+    if(width>=namewidth+77) printf "   RECENT"
     print ""
     for(h=1;h<=hosts;h++) {
         printf "%-*s  ",namewidth,ip[h]
@@ -104,18 +130,19 @@ function draw(    h,j,v,state,c,cols,start) {
         state=!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
         c=!count[h]?cyan:run[h]>=5?red:run[h]?yellow:green
         printf "%s%-5s%s %s%9s%s %11s %8d",c,state,reset,shade(v),(!count[h]||v<0?"-":sprintf("%.2f",v)),reset,(run[h]+0) "/" (worst[h]+0),count[h]
-        if(wide) printf "   %s%s%s",c,graph[h],reset
+        if(width>=namewidth+57) printf " %8s %8s",prev[h]?sprintf("%.2f",low[h]):"-",prev[h]?sprintf("%.2f",peak[h]):"-"
+        if(width>=namewidth+77) printf "   %s%s%s",c,graph[h],reset
         print ""
     }
     cols=int((width-namewidth-2)/8)
     if(cols<1) cols=1
-    for(start=1;start<=6;start+=cols) {
-        printf "\n%-*s ",namewidth,"PACKET LOSS"
+    for(m=1;m<=3;m++) for(start=1;start<=6;start+=cols) {
+        printf "\n%-*s ",namewidth,(m==1?"PACKET LOSS":m==2?"AVG RTT ms":"JITTER ms")
         for(j=start;j<=6 && j<start+cols;j++) printf "%8s",labels[j]
         print ""
         for(h=1;h<=hosts;h++) {
             printf "%-*s ",namewidth,ip[h]
-            for(j=start;j<=6 && j<start+cols;j++) printf "%s",percent(h,j)
+            for(j=start;j<=6 && j<start+cols;j++) printf "%s",cell(h,j,m)
             print ""
         }
     }
@@ -145,6 +172,8 @@ function flushhost(h,now,    k) {
     }
 }
 $1=="tick" {
+    if(!began) began=$2
+    elapsed=$2-began
     for(i=1;i<=hosts;i++) { if(!error[i]) flushhost(i,$2); expire(i,$2) }
     draw(); next
 }
