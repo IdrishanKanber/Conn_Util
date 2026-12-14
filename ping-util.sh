@@ -45,7 +45,7 @@ cleanup() {
 exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
-    rows=24; graphs=1
+    rows=24; graphs=1; historyLimit=512
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
     split("10 60 300 900 3600",span)
@@ -82,7 +82,7 @@ function record(h,v,t,    n,j,d) {
     last[h]=v
     run[h]=(v<0 ? run[h]+1 : 0)
     if(run[h]>worst[h]) worst[h]=run[h]
-    recent[h,n%30]=v
+    recent[h,n%historyLimit]=v
 }
 # Each window advances its own cursor. Only session counters survive an hour.
 function expire(h,now,    j,n) {
@@ -119,15 +119,15 @@ function charts(    h,i,n,v,peak,room) {
     room=int((rows-3)/hosts)
     compact=room<3
     cols=int((width-(compact?namewidth+3:13))/2)
-    if(cols>30) cols=30
+    if(cols>historyLimit) cols=historyLimit
     if(cols<1) cols=1
-    height=room-2-(room>=4)-(room>=13)-(room>=14)
-    if(height>8) height=8
+    # Reserve the host label, baseline, latest readings and a separating row.
+    height=room-2-(room>=4)-(room>=5)
     if(height<1) height=1
     for(h=1;h<=hosts;h++) {
         n=count[h]<cols?count[h]:cols
         for(i=1;i<=n;i++) {
-            v=recent[h,(count[h]-n+i)%30]
+            v=recent[h,(count[h]-n+i)%historyLimit]
             if(v>peak) peak=v
         }
     }
@@ -139,18 +139,17 @@ function charts(    h,i,n,v,peak,room) {
 }
 function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
     n=count[h]<cols?count[h]:cols
-    if(room>=13) frame=frame "\n"
+    if(room>=5) frame=frame "\n"
     frame=frame sprintf("%s%-*s%s  ",cyan,namewidth,ip[h],reset)
     if(error[h] || diagnostic[h]) { frame=frame red error[h] diagnostic[h] reset "\n"; return }
     if(!n) { frame=frame "Waiting for probes" "\n"; return }
     for(i=1;i<=n;i++) {
-        v=recent[h,(count[h]-n+i)%30]
+        v=recent[h,(count[h]-n+i)%historyLimit]
         values[i]=v
         if(v>=0) good++
         if(v>top) top=v
     }
     if(!compact) {
-        if(room>=14) frame=frame "\n"
         frame=frame sprintf("RTT (ms)   Peak %s   %d probes%s\n",good?sprintf("%.2f ms",top):"-",n,(width>namewidth+57?", newest at right":""))
     }
     for(r=compact?0:height;r>=0;r--) {
@@ -165,7 +164,7 @@ function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
     if(room>=4) {
         frame=frame sprintf("Latest (ms):")
         k=int((width-13)/10)
-        if(k>6) k=6
+        if(k>n) k=n
         for(i=n>k?n-k+1:1;i<=n;i++) frame=frame sprintf("%10s",values[i]<0?"LOSS":sprintf("%.2f",values[i]))
         frame=frame "\n"
     }
@@ -173,6 +172,7 @@ function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
 function draw(    h,j,v,state,c,cols,start,m) {
     frame=""
     heading=sprintf("%sPING UTIL%s  %gms interval  %gms timeout  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
+    if(width<88) heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
     if(graphs) {
         charts()
         return

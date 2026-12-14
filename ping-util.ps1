@@ -65,7 +65,7 @@ function Get-Shade($v) {
 function Show-Graph($s,$room,$height,$step,$cols) {
     $name=$s.Name.PadRight($nameWidth)
     if ($colors) { $name="`e[96m$name`e[0m" }
-    if ($room -ge 13) { '' }
+    if ($room -ge 5) { '' }
     if ($s.Error) { "$name  ERROR $($s.Error)"; return }
     $values=$s.Recent.ToArray()
     $n=[Math]::Min($cols,$values.Length)
@@ -75,7 +75,7 @@ function Show-Graph($s,$room,$height,$step,$cols) {
     for ($i=$offset; $i -lt $values.Length; $i++) { $peak=[Math]::Max($peak,$values[$i]) }
     $peakLabel=if ($peak -lt 0) {'-'} else {'{0:F2} ms' -f $peak}
     if ($room -ge 3) {
-        $prefix=if ($room -ge 14) { "$name`n" } else { "$name  " }
+        $prefix="$name  "
         $hint=if ($width -gt $nameWidth+57) { ', newest at right' } else { '' }
         "${prefix}RTT (ms)   Peak $peakLabel   $n probes$hint"
     }
@@ -95,7 +95,7 @@ function Show-Graph($s,$room,$height,$step,$cols) {
         $line
     }
     if ($room -ge 4) {
-        $k=[Math]::Clamp([int][Math]::Floor(($width-13)/10),0,6)
+        $k=[Math]::Clamp([int][Math]::Floor(($width-13)/10),0,$n)
         $line='Latest (ms):'
         for ($i=[Math]::Max($offset,$values.Length-$k); $i -lt $values.Length; $i++) {
             $line+=if ($values[$i] -lt 0) {'      LOSS'} else {'{0,10:F2}' -f $values[$i]}
@@ -109,8 +109,9 @@ function Get-Dashboard([long]$now) {
         $rows=if ($screen) { [Console]::WindowHeight } else {24}
         $room=[int][Math]::Floor(($rows-3)/$states.Count)
         $prefix=if ($room -lt 3) { $nameWidth+3 } else {13}
-        $cols=[Math]::Clamp([int][Math]::Floor(($width-$prefix)/2),1,30)
-        $height=[Math]::Clamp($room-2-[int]($room -ge 4)-[int]($room -ge 13)-[int]($room -ge 14),0,8)
+        $cols=[Math]::Clamp([int][Math]::Floor(($width-$prefix)/2),1,$historyLimit)
+        # Reserve the host label, baseline, latest readings and a separating row.
+        $height=[Math]::Max(0,$room-2-[int]($room -ge 4)-[int]($room -ge 5))
         # Use one scale across hosts so equal RTTs draw equal bars.
         $peak=0.0
         foreach ($s in $states) {
@@ -164,6 +165,7 @@ function Get-Dashboard([long]$now) {
 $labels='10s','1m','5m','15m','1h','Session'
 $nameWidth=15
 $graphs=$true
+$historyLimit=512
 $states=@(foreach ($target in $Targets) {
     $address=[ipaddress]::Parse($target)
     $nameWidth=[Math]::Max($nameWidth,$target.Length)
@@ -221,7 +223,7 @@ try {
                     $s.Run++; $s.Worst=[Math]::Max($s.Worst,$s.Run)
                 }
                 $s.Last=$v
-                if ($s.Recent.Count -eq 30) { [void]$s.Recent.Dequeue() }
+                if ($s.Recent.Count -eq $historyLimit) { [void]$s.Recent.Dequeue() }
                 $s.Recent.Enqueue($v)
                 $sample=@{At=$p.At; Rtt=[double]$v}
                 foreach ($w in $s.Windows) { $w.Add($sample) }
@@ -232,7 +234,8 @@ try {
             if ($screen) { $width=[Console]::WindowWidth }
             if (!$paused) {
                 $view=if ($graphs) {"stats"} else {"graph"}
-                $heading="PING UTIL  ${IntervalMs}ms interval  ${TimeoutMs}ms timeout  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
+                $timing=if ($width -lt 88) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
+                $heading="PING UTIL  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
                 $frame=Get-Dashboard $now
                 if ($screen) { [Console]::Write("`e[H`e[J") }
                 [Console]::WriteLine("$heading  [g] $view  [p] pause  [q] quit`n$frame")
