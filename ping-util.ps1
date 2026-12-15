@@ -76,7 +76,7 @@ function Show-Graph($s,$room,$height,$step,$cols) {
     $peakLabel=if ($peak -lt 0) {'-'} else {'{0:F2} ms' -f $peak}
     if ($room -ge 3) {
         $prefix="$name  "
-        $hint=if ($width -gt $nameWidth+57) { ', newest at right' } else { '' }
+        $hint=if ($tile -gt $nameWidth+57) { ', newest at right' } else { '' }
         "${prefix}RTT (ms)   Peak $peakLabel   $n probes$hint"
     }
     for ($r=$height; $r -ge 0; $r--) {
@@ -95,7 +95,7 @@ function Show-Graph($s,$room,$height,$step,$cols) {
         $line
     }
     if ($room -ge 4) {
-        $k=[Math]::Clamp([int][Math]::Floor(($width-13)/10),0,$n)
+        $k=[Math]::Clamp([int][Math]::Floor(($tile-12)/10),0,$n)
         $line='Latest (ms):'
         for ($i=[Math]::Max($offset,$values.Length-$k); $i -lt $values.Length; $i++) {
             $line+=if ($values[$i] -lt 0) {'      LOSS'} else {'{0,10:F2}' -f $values[$i]}
@@ -103,13 +103,46 @@ function Show-Graph($s,$room,$height,$step,$cols) {
         $line
     }
 }
+function Get-Compact([long]$now) {
+    $across=[Math]::Clamp([int][Math]::Floor(($width+1)/($nameWidth+27)),1,$states.Count)
+    $depth=[Math]::Max(1,$rows-4)
+    $size=$across*$depth
+    $pages=[int][Math]::Ceiling($states.Count/$size)
+    $script:page=($page+$pages)%$pages
+    $start=$page*$size
+    $title="COMPACT   $($states.Count) hosts   session loss"
+    if ($pages -gt 1) { $title+="   $($page+1)/$pages [b/n]" }
+    $title
+    $head='{0} {1,-5} {2,8} {3,8}' -f 'HOST'.PadRight($nameWidth),'STATE','LAST ms','LOSS'
+    (@($head)*$across) -join '  '
+    for ($r=0; $r -lt $depth -and $start+$r*$across -lt $states.Count; $r++) {
+        $entries=for ($c=0; $c -lt $across; $c++) {
+            $index=$start+$r*$across+$c
+            if ($index -ge $states.Count) { break }
+            $s=$states[$index]
+            $state=if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Run -ge 5) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
+            $lat=if ($state -eq 'UP') {'{0,8:F2}' -f $s.Last} else {'       -'}
+            $status=$state.PadRight(5)
+            if ($colors) {
+                $color=switch ($state) { 'UP' {92} 'WAIT' {96} 'LOSS' {93} default {91} }
+                $status="`e[${color}m$status`e[0m"
+                if ($state -eq 'UP') { $lat="`e[$(Get-Shade $s.Last)m$lat`e[0m" }
+            }
+            "$($s.Name.PadRight($nameWidth)) $status $lat $(Format-Cell $s.Windows[5] 'PACKET LOSS' $now)"
+        }
+        $entries -join '  '
+    }
+}
 function Get-Dashboard([long]$now) {
     $lines=[Collections.Generic.List[string]]::new()
-    if ($graphs) {
-        $rows=if ($screen) { [Console]::WindowHeight } else {24}
-        $room=[int][Math]::Floor(($rows-3)/$states.Count)
-        $prefix=if ($room -lt 3) { $nameWidth+3 } else {13}
-        $cols=[Math]::Clamp([int][Math]::Floor(($width-$prefix)/2),1,$historyLimit)
+    if ($mode -eq 'C') { return (Get-Compact $now) -join "`n" }
+    if ($mode -eq 'G') {
+        $grids=1
+        while ($grids -lt $across -and ($grids*$down -lt $states.Count -or ($states.Count -gt 2 -and $grids*$grids -lt $states.Count))) { $grids++ }
+        $bands=[Math]::Ceiling($states.Count/$grids)
+        $room=[int][Math]::Floor(($rows-3)/$bands)
+        $tile=[int][Math]::Floor(($width+1)/$grids)-2
+        $cols=[Math]::Clamp([int][Math]::Floor(($tile-12)/2),1,$historyLimit)
         # Reserve the host label, baseline, latest readings and a separating row.
         $height=[Math]::Max(0,$room-2-[int]($room -ge 4)-[int]($room -ge 5))
         # Use one scale across hosts so equal RTTs draw equal bars.
@@ -127,32 +160,52 @@ function Get-Dashboard([long]$now) {
                 if ($step*$height*$factor -ge $peak) { $step*=$factor; break }
             }
         }
-        foreach ($s in $states) {
-            foreach ($line in (Show-Graph $s $room $height $step $cols)) { $lines.Add($line) }
+        for ($start=0; $start -lt $states.Count; $start+=$grids) {
+            $band=[string[]]::new($room)
+            $end=[Math]::Min($states.Count,$start+$grids)
+            for ($i=$start; $i -lt $end; $i++) {
+                $chart=@(Show-Graph $states[$i] $room $height $step $cols)
+                for ($r=0; $r -lt $room; $r++) {
+                    $part=[string]$chart[$r]
+                    $plain=$part -replace '\x1b\[[0-9;]*m',''
+                    if ($plain.Length -gt $tile) { $part=$plain=$plain.Substring(0,$tile) }
+                    $band[$r]+=$part
+                    if ($i+1 -lt $end) { $band[$r]+=' '*($tile+2-$plain.Length) }
+                }
+            }
+            $lines.AddRange($band)
         }
         $lines.Add('            # latency   . reply   X loss')
         return ($lines -join "`n")
     }
-    $lines.Add("... collecting   - insufficient data   min/max in ms since start`n")
+    $columns=[Math]::Max(1,[int][Math]::Floor(($width-$nameWidth-2)/8))
+    $blocks=3*[Math]::Ceiling(6/$columns)
+    $limit=[Math]::Max(1,[int][Math]::Floor(($rows-5-2*$blocks)/($blocks+1)))
+    $pages=[int][Math]::Ceiling($states.Count/$limit)
+    $script:page=($page+$pages)%$pages
+    $first=$page*$limit
+    $visible=$states[$first..([Math]::Min($states.Count,$first+$limit)-1)]
+    if ($pages -gt 1) { $lines.Add("STATS   $($page+1)/$pages [b/n]`n") }
+    else { $lines.Add("... collecting   - insufficient data`n") }
     $heading='HOST'.PadRight($nameWidth)+'  STATE   LAST ms  RUN/WORST   PROBES      MIN      MAX'
-    $lines.Add($heading)
-    foreach ($s in $states) {
+    $lines.Add($heading.Substring(0,[Math]::Min($heading.Length,$width-1)))
+    foreach ($s in $visible) {
         $name=$s.Name.PadRight($nameWidth)
         if ($s.Error) { $lines.Add("$name  ERROR $($s.Error)"); continue }
         $state=if (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Run -ge 5) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
         $last=if ($s.Last -lt 0) {'        -'} else {'{0,9:F2}' -f $s.Last}
         if ($colors -and $s.Last -ge 0) { $last="`e[$(Get-Shade $s.Last)m$last`e[0m" }
         $row='{0}  {1,-5} {2} {3,10} {4,8} {5,8:F2} {6,8:F2}' -f $name,$state,$last,"$($s.Run)/$($s.Worst)",$s.Windows[5].Total,$s.Min,$s.Max
+        if ($width -lt $nameWidth+57) { $row=($row -replace '\x1b\[[0-9;]*m','').Substring(0,$nameWidth+38) }
         $lines.Add($row)
     }
-    $columns=[Math]::Max(1,[int][Math]::Floor(($width-$nameWidth-2)/8))
     foreach ($metric in 'PACKET LOSS','AVG RTT ms','JITTER ms') {
         for ($start=0;$start -lt 6;$start+=$columns) {
             $indices=$start..([Math]::Min(5,$start+$columns-1))
             $row=$metric.PadRight($nameWidth+1)
             foreach ($j in $indices) { $row+=$labels[$j].PadLeft(8) }
             $lines.Add("`n$row")
-            foreach ($s in $states) {
+            foreach ($s in $visible) {
                 $row=$s.Name.PadRight($nameWidth+1)
                 foreach ($j in $indices) { $row+=Format-Cell $s.Windows[$j] $metric $now }
                 $lines.Add($row)
@@ -164,7 +217,10 @@ function Get-Dashboard([long]$now) {
 
 $labels='10s','1m','5m','15m','1h','Session'
 $nameWidth=15
-$graphs=$true
+$preferred='G'
+$mode='G'
+$locked=$false
+$page=0
 $historyLimit=512
 $states=@(foreach ($target in $Targets) {
     $address=[ipaddress]::Parse($target)
@@ -194,7 +250,13 @@ try {
                     [Console]::WriteLine("`e[H`e[J$heading  PAUSED  [p] resume  [q] quit`n$frame")
                 } else { $refreshAt=0 }
             }
-            if (!$paused -and $key -eq 'G') { $graphs=!$graphs; $refreshAt=0 }
+            if (!$paused -and !$locked -and $key -in 'G','S','C') {
+                $preferred=$key.ToString(); $page=0; $refreshAt=0
+            }
+            if (!$paused -and $mode -ne 'G' -and $key -in 'N','B') {
+                if ($key -eq 'N') { $page++ } else { $page-- }
+                $refreshAt=0
+            }
         }
         $now=$clock.ElapsedMilliseconds
         $send=$now -ge $sendAt
@@ -233,12 +295,18 @@ try {
             foreach ($s in $states) { foreach ($w in $s.Windows) { $w.Expire($now) } }
             if ($screen) { $width=[Console]::WindowWidth }
             if (!$paused) {
-                $view=if ($graphs) {"stats"} else {"graph"}
+                $rows=if ($screen) { [Console]::WindowHeight } else {24}
+                $across=[int][Math]::Floor(($width+1)/57)
+                $down=[int][Math]::Floor(($rows-2)/13)
+                $locked=$states.Count -gt 12 -or $states.Count -gt $across*$down
+                $mode=if ($locked) {'C'} else {$preferred}
+                $keys=if ($locked) {''} elseif ($width -lt 104) {'[g/s/c] '} else {'[g] graph [s] stats [c] compact '}
                 $timing=if ($width -lt 88) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
                 $heading="PING UTIL  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
+                if ($width -lt 80) { $heading="PING UTIL "+$heading.Substring($heading.Length-8) }
                 $frame=Get-Dashboard $now
                 if ($screen) { [Console]::Write("`e[H`e[J") }
-                [Console]::WriteLine("$heading  [g] $view  [p] pause  [q] quit`n$frame")
+                [Console]::WriteLine("$heading  ${keys}[p] pause [q] quit`n$frame")
             }
             $refreshAt=$now+500
         }

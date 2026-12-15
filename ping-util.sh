@@ -45,7 +45,7 @@ cleanup() {
 exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
-    rows=24; graphs=1; historyLimit=512
+    rows=24; preferred="g"; historyLimit=512
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
     split("10 60 300 900 3600",span)
@@ -114,11 +114,73 @@ function cell(h,j,m,    n,v) {
     v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
+# Each chart gets 55 columns plus a gutter and 12 rows plus a blank line.
+function layout(    across,down) {
+    across=int((width+1)/57)
+    down=int((rows-2)/13)
+    locked=(hosts>12 || across*down<hosts || down<1)
+    mode=locked?"c":preferred
+    if(locked) return
+    grids=1
+    while(grids<across && (grids*down<hosts || (hosts>2 && grids*grids<hosts))) grids++
+    bands=int((hosts+grids-1)/grids)
+    tile=int((width+1)/grids)-2
+}
+function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head) {
+    across=int((width+1)/(namewidth+27))
+    if(across<1) across=1
+    if(across>hosts) across=hosts
+    depth=rows-4
+    if(depth<1) depth=1
+    size=depth*across
+    pages=int((hosts+size-1)/size)
+    page=(page+pages)%pages
+    start=page*size
+    frame=sprintf("COMPACT   %d hosts   session loss",hosts)
+    if(pages>1) frame=frame sprintf("   %d/%d [b/n]",page+1,pages)
+    frame=frame "\n"
+    head=sprintf("%-*s %-5s %8s %8s",namewidth,"HOST","STATE","LAST ms","LOSS")
+    for(c=0;c<across;c++) frame=frame (c?"  ":"") head
+    frame=frame "\n"
+    for(r=0;r<depth && start+r*across<hosts;r++) {
+        for(c=0;c<across;c++) {
+            h=start+r*across+c+1
+            if(h>hosts) break
+            v=last[h]
+            state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+            color=state=="UP"?green:state=="WAIT"?cyan:(state=="WARN"||state=="LOSS")?yellow:red
+            lat=state=="UP"?sprintf("%.2f",v):"-"
+            entry=sprintf("%-*s %s%-5s%s %s%8s%s %s",namewidth,ip[h],color,state,reset,shade(v),lat,reset,percent(h,6))
+            frame=frame (c?"  ":"") entry
+        }
+        frame=frame "\n"
+    }
+}
+# Compose the row of charts without counting ANSI color codes as columns.
+function gridBand(start,room,    h,end,r,n,lines,plainText,part,band) {
+    end=start+grids-1
+    if(end>hosts) end=hosts
+    for(h=start;h<=end;h++) {
+        frame=""
+        chart(h,room)
+        n=split(frame,lines,"\n")
+        for(r=1;r<=room;r++) {
+            part=r<n?lines[r]:""
+            plainText=part
+            gsub(/\033\[[0-9;]*m/,"",plainText)
+            if(length(plainText)>tile) { part=substr(plainText,1,tile); plainText=part }
+            band[r]=band[r] part
+            if(h<end) band[r]=band[r] sprintf("%*s",tile+2-length(plainText),"")
+        }
+    }
+    frame=""
+    for(r=1;r<=room;r++) frame=frame band[r] "\n"
+    return frame
+}
 # One common scale for the visible probes of all destinations.
-function charts(    h,i,n,v,peak,room) {
-    room=int((rows-3)/hosts)
-    compact=room<3
-    cols=int((width-(compact?namewidth+3:13))/2)
+function charts(    h,i,n,v,peak,room,output) {
+    room=int((rows-3)/bands)
+    cols=int((tile-12)/2)
     if(cols>historyLimit) cols=historyLimit
     if(cols<1) cols=1
     # Reserve the host label, baseline, latest readings and a separating row.
@@ -134,7 +196,8 @@ function charts(    h,i,n,v,peak,room) {
     step=peak>0?0.01:1
     while(step*height*10<peak) step*=10
     if(step*height<peak) step*=(2*step*height>=peak?2:3*step*height>=peak?3:5*step*height>=peak?5:10)
-    for(h=1;h<=hosts;h++) chart(h,room)
+    for(h=1;h<=hosts;h+=grids) output=output gridBand(h,room)
+    frame=output
     frame=frame "            # latency   . reply   X loss" "\n"
 }
 function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
@@ -149,11 +212,9 @@ function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
         if(v>=0) good++
         if(v>top) top=v
     }
-    if(!compact) {
-        frame=frame sprintf("RTT (ms)   Peak %s   %d probes%s\n",good?sprintf("%.2f ms",top):"-",n,(width>namewidth+57?", newest at right":""))
-    }
-    for(r=compact?0:height;r>=0;r--) {
-        line=compact?"":sprintf("%9.2f | ",step*r)
+    frame=frame sprintf("RTT (ms)   Peak %s   %d probes%s\n",good?sprintf("%.2f ms",top):"-",n,(tile>namewidth+57?", newest at right":""))
+    for(r=height;r>=0;r--) {
+        line=sprintf("%9.2f | ",step*r)
         for(i=1;i<=n;i++) {
             v=values[i]
             bar=r==0?(v<0?"X":"."):(v>(r-1)*step?"#":" ")
@@ -163,25 +224,38 @@ function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
     }
     if(room>=4) {
         frame=frame sprintf("Latest (ms):")
-        k=int((width-13)/10)
+        k=int((tile-12)/10)
         if(k>n) k=n
         for(i=n>k?n-k+1:1;i<=n;i++) frame=frame sprintf("%10s",values[i]<0?"LOSS":sprintf("%.2f",values[i]))
         frame=frame "\n"
     }
 }
-function draw(    h,j,v,state,c,cols,start,m) {
+function draw(    h,j,v,state,c,cols,start,m,blocks,limit,firstHost,lastHost) {
     frame=""
     heading=sprintf("%sPING UTIL%s  %gms interval  %gms timeout  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
-    if(width<88) heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
-    if(graphs) {
+    if(width<96) heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
+    layout()
+    if(width<80) heading=sprintf("PING UTIL %02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60)
+    if(mode=="c") { compactView(); return }
+    if(mode=="g") {
         charts()
         return
     }
-    frame=frame "... collecting   - insufficient data   min/max in ms since start\n" "\n"
+    cols=int((width-namewidth-2)/8)
+    if(cols<1) cols=1
+    blocks=3*int((6+cols-1)/cols)
+    limit=int((rows-5-2*blocks)/(blocks+1))
+    if(limit<1) limit=1
+    pages=int((hosts+limit-1)/limit)
+    page=(page+pages)%pages
+    firstHost=page*limit+1
+    lastHost=firstHost+limit-1
+    if(lastHost>hosts) lastHost=hosts
+    frame=pages>1?sprintf("STATS   %d/%d [b/n]\n\n",page+1,pages):"... collecting   - insufficient data\n\n"
     frame=frame sprintf("%-*s  %-5s %9s %11s %8s",namewidth,"HOST","STATE","LAST ms","RUN/WORST","PROBES")
     if(width>=namewidth+57) frame=frame sprintf(" %8s %8s","MIN","MAX")
     frame=frame "\n"
-    for(h=1;h<=hosts;h++) {
+    for(h=firstHost;h<=lastHost;h++) {
         frame=frame sprintf("%-*s  ",namewidth,ip[h])
         if(error[h]) { frame=frame red "ERROR " reset error[h] "\n"; continue }
         if(diagnostic[h]) { frame=frame yellow "WARN  " reset diagnostic[h] "\n"; continue }
@@ -192,13 +266,11 @@ function draw(    h,j,v,state,c,cols,start,m) {
         if(width>=namewidth+57) frame=frame sprintf(" %8s %8s",prev[h]?sprintf("%.2f",low[h]):"-",prev[h]?sprintf("%.2f",peak[h]):"-")
         frame=frame "\n"
     }
-    cols=int((width-namewidth-2)/8)
-    if(cols<1) cols=1
     for(m=1;m<=3;m++) for(start=1;start<=6;start+=cols) {
         frame=frame sprintf("\n%-*s ",namewidth,(m==1?"PACKET LOSS":m==2?"AVG RTT ms":"JITTER ms"))
         for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%8s",labels[j])
         frame=frame "\n"
-        for(h=1;h<=hosts;h++) {
+        for(h=firstHost;h<=lastHost;h++) {
             frame=frame sprintf("%-*s ",namewidth,ip[h])
             for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%s",cell(h,j,m))
             frame=frame "\n"
@@ -208,7 +280,9 @@ function draw(    h,j,v,state,c,cols,start,m) {
 }
 # Keep only the last displayed frame. Measurements continue while it is frozen.
 function show(    keys) {
-    keys=paused?"PAUSED  [p] resume  [q] quit":"[g] " (graphs?"stats":"graph") "  [p] pause  [q] quit"
+    keys=paused?"PAUSED  [p] resume  [q] quit":(locked?"":"[g] graph [s] stats [c] compact ") "[p] pause [q] quit"
+    if(width<104 && !locked && !paused) keys="[g/s/c] [p] pause [q] quit"
+    if(width<48) keys=paused?"PAUSED [p] [q]":"[p] [q]"
     if(tty) printf "\033[H\033[J"
     printf "%s  %s\n%s",heading,keys,frame
     fflush()
@@ -235,7 +309,8 @@ function flushhost(h,now,    k) {
         delete reply[k]; delete sent[k]; first[h]++
     }
 }
-$1=="g" { if(!paused) graphs=!graphs; next }
+$1~/^[gsc]$/ { if(!paused && !locked) { preferred=$1; page=0 }; next }
+$1~/^[nb]$/ { if(!paused && mode!="g") page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
     if(tty) printf "\033[0m\033[?25h\033[?1049l%s\n%s",heading,frame
@@ -286,7 +361,7 @@ while :; do
     if IFS= read -rsn1 -t 0.5 key; then
         case ${key,,} in
             q) printf 'q\n' >&3; saved=1; break ;;
-            g|p) printf '%s\n' "${key,,}" >&3 ;;
+            g|s|c|p|n|b) printf '%s\n' "${key,,}" >&3 ;;
         esac
     elif (( $? == 1 )); then
         sleep 0.5
