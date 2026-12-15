@@ -180,7 +180,7 @@ exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
-    rows=24; preferred="g"; historyLimit=512
+    rows=24; preferred="g"; rangeId=2; split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",glyph," ")
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
     split("10 60 300 900 3600",span)
@@ -193,13 +193,11 @@ BEGIN {
     }
 }
 function shade(v) { return v<0 || v>=150 ? red : v>=80 ? orange : v>=30 ? yellow : green }
-function record(h,v,t,    n,j,d) {
+function record(h,v,t,    n,j,d,duration) {
     n=++count[h]
     stamp[h,n]=t
     rtt[h,n]=v
     if(v>=0) {
-        if(!prev[h] || v<low[h]) low[h]=v
-        if(v>peak[h]) peak[h]=v
         d=v-prior[h]
         if(d<0) d=-d
         # Store each change on its earlier sample so both ends must be in range.
@@ -209,24 +207,47 @@ function record(h,v,t,    n,j,d) {
         total[h,j]++
         lost[h,j]+=(v<0)
         if(v>=0) {
+            # Dense frequency buckets keep percentile work proportional to distinct RTTs.
+            if(hosts<=12 && !frequency[h,j,v]++) {
+                bucket[h,j,++distinct[h,j]]=v
+                position[h,j,v]=distinct[h,j]
+            }
             sum[h,j]+=v
             if(prev[h]>removed[h,j]) variation[h,j]+=d
         }
     }
     if(v>=0) { prior[h]=v; prev[h]=n }
     last[h]=v
+    if(v<0 && !run[h]) outageStart[h]=t
+    if(v>=0) {
+        lastSeen[h]=t+v/1000
+        if(run[h]>=5) {
+            duration=t-outageStart[h]
+            downtime[h]+=duration
+            if(duration>longest[h]) longest[h]=duration
+        }
+    } else if(run[h]==4) outages[h]++
     run[h]=(v<0 ? run[h]+1 : 0)
     if(run[h]>worst[h]) worst[h]=run[h]
-    recent[h,n%historyLimit]=v
 }
 # Each window advances its own cursor. Only session counters survive an hour.
-function expire(h,now,    j,n) {
+function expire(h,now,    j,n,v,pos,tail) {
     for(j=1;j<=5;j++) {
         n=removed[h,j]+1
         while(n<=count[h] && stamp[h,n]<=now-span[j]+0.0000005) {
             if(rtt[h,n]<0) lost[h,j]--
             else {
-                sum[h,j]-=rtt[h,n]
+                v=rtt[h,n]
+                if(hosts<=12 && --frequency[h,j,v]==0) {
+                    pos=position[h,j,v]
+                    tail=bucket[h,j,distinct[h,j]]
+                    bucket[h,j,pos]=tail
+                    position[h,j,tail]=pos
+                    delete bucket[h,j,distinct[h,j]--]
+                    delete position[h,j,v]
+                    delete frequency[h,j,v]
+                }
+                sum[h,j]-=v
                 variation[h,j]-=change[h,n]
             }
             total[h,j]--
@@ -241,35 +262,43 @@ function percent(h,j,    v,c) {
     c=v>5?red:v>1?orange:v>0?yellow:green
     return c sprintf("%7.2f%%",v) reset
 }
+# Select a weighted rank without a non-portable awk sorting extension.
+function rankRTT(h,j,rank,    i,n,v,pivot,below,equal,keep,values,weights) {
+    for(i=1;i<=distinct[h,j];i++) {
+        v=bucket[h,j,i]
+        values[++n]=v
+        weights[n]=frequency[h,j,v]
+    }
+    while(n>0) {
+        pivot=values[1+int(rand()*n)]
+        below=equal=0
+        for(i=1;i<=n;i++) {
+            if(values[i]<pivot) below+=weights[i]
+            else if(values[i]==pivot) equal+=weights[i]
+        }
+        if(rank>below && rank<=below+equal) return pivot
+        keep=0
+        for(i=1;i<=n;i++) {
+            if(rank<=below ? values[i]<pivot : values[i]>pivot) {
+                values[++keep]=values[i]
+                weights[keep]=weights[i]
+            }
+        }
+        if(rank>below) rank-=below+equal
+        n=keep
+    }
+}
 function cell(h,j,m,    n,v) {
     if(j<6 && elapsed<span[j]) return "     ..."
     if(m==1) return percent(h,j)
     n=total[h,j]-lost[h,j]
     if(n<1 || (m==3 && n<2)) return "       -"
+    if(m==6 || m==7) return sprintf("%8.2f",rankRTT(h,j,m==6?1:n))
+    if(m==4 || m==5) return sprintf("%8.2f",rankRTT(h,j,int((n*(m==4?95:99)+99)/100)))
     v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
-# Each chart gets 55 columns plus a gutter and 12 rows plus a blank line.
-function layout(    across,down,h) {
-    across=int((width+1)/57)
-    down=int((rows-2)/13)
-    locked=(hosts>12 || across*down<hosts || down<1)
-    mode=locked?"c":preferred
-    if(locked) return
-    plotted=0
-    downList=""
-    for(h=1;h<=hosts;h++) {
-        if(run[h]>=5 && !error[h] && !diagnostic[h])
-            downList=downList sprintf("%sDOWN%s  %-*s  %d missed\n",red,reset,namewidth,ip[h],run[h])
-        else plot[++plotted]=h
-    }
-    if(!plotted) return
-    grids=1
-    while(grids<across && (grids*down<plotted || (plotted>2 && grids*grids<plotted))) grids++
-    bands=int((plotted+grids-1)/grids)
-    tile=int((width+1)/grids)-2
-}
-function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group) {
+function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group,extra) {
     num=0
     for(h=1;h<=hosts;h++) {
         state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
@@ -278,7 +307,8 @@ function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,h
         tally[group]++
         if(filterId==1 || filters[filterId]==group) visible[++num]=h
     }
-    across=int((width+1)/(namewidth+27))
+    extra=(width>=namewidth+43)
+    across=int((width+1)/(namewidth+27+extra*16))
     if(across<1) across=1
     if(across>hosts) across=hosts
     depth=rows-5
@@ -293,6 +323,7 @@ function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,h
     frame=frame sprintf("UP %d  DOWN %d  WAIT %d  ISSUE %d\n",tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"])
     if(!num) { frame=frame "No hosts match this filter\n"; return }
     head=sprintf("%-*s %-5s %8s %8s",namewidth,"HOST","STATE","LAST ms","LOSS")
+    if(extra) head=head "    RUN     SEEN"
     for(c=0;c<across;c++) frame=frame (c?"  ":"") head
     frame=frame "\n"
     for(r=0;r<depth && start+r*across<num;r++) {
@@ -305,169 +336,162 @@ function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,h
             color=state=="UP"?green:state=="WAIT"?cyan:(state=="WARN"||state=="LOSS")?yellow:red
             lat=state=="UP"?sprintf("%.2f",v):"-"
             entry=sprintf("%-*s %s%-5s%s %s%8s%s %s",namewidth,ip[h],color,state,reset,shade(v),lat,reset,percent(h,6))
+            if(extra) entry=entry sprintf(" %6s %8s",count[h]?run[h]:"-",state=="UP"||state=="WAIT"?"-":age(h))
             frame=frame (c?"  ":"") entry
         }
         frame=frame "\n"
     }
 }
-# Compose the row of charts without counting ANSI color codes as columns.
-function gridBand(start,room,    h,end,r,n,lines,plainText,part,band) {
-    end=start+grids-1
-    if(end>plotted) end=plotted
-    for(h=start;h<=end;h++) {
-        frame=""
-        chart(plot[h],room)
-        n=split(frame,lines,"\n")
-        for(r=1;r<=room;r++) {
-            part=r<n?lines[r]:""
-            plainText=part
-            gsub(/\033\[[0-9;]*m/,"",plainText)
-            if(length(plainText)>tile) { part=substr(plainText,1,tile); plainText=part }
-            band[r]=band[r] part
-            if(h<end) band[r]=band[r] sprintf("%*s",tile+2-length(plainText),"")
-        }
-    }
-    frame=""
-    for(r=1;r<=room;r++) frame=frame band[r] "\n"
-    return frame
+function age(h,    a) {
+    if(!(h in lastSeen)) return "Never"
+    a=clockNow-lastSeen[h]
+    return sprintf("%.2fs",a>0?a:0)
 }
-# One common scale for the visible probes of all destinations.
-function charts(    h,i,n,v,peak,room,output,j) {
-    if(!plotted) { frame=downList; return }
-    room=int((rows-3-(hosts-plotted))/bands)
-    cols=int((tile-12)/2)
-    if(cols>historyLimit) cols=historyLimit
-    if(cols<1) cols=1
-    # Reserve the host label, baseline, latest readings and a separating row.
-    height=room-2-(room>=4)-(room>=5)
-    if(height<1) height=1
-    for(j=1;j<=plotted;j++) {
-        h=plot[j]
-        n=count[h]<cols?count[h]:cols
-        for(i=1;i<=n;i++) {
-            v=recent[h,(count[h]-n+i)%historyLimit]
-            if(v>peak) peak=v
-        }
-    }
-    step=peak>0?0.01:1
-    while(step*height*10<peak) step*=10
-    if(step*height<peak) step*=(2*step*height>=peak?2:3*step*height>=peak?3:5*step*height>=peak?5:10)
-    for(h=1;h<=plotted;h+=grids) output=output gridBand(h,room)
-    frame=output downList
-    frame=frame "            # latency   . reply   X loss" "\n"
+function statsRow(h,j,    line) {
+    if(j<6 && elapsed<span[j]) return sprintf("%-7s%9s%7s%8s%8s%8s%8s%8s%8s%8s",labels[j],"...","...","...","...","...","...","...","...","...")
+    line=sprintf("%-7s%9d%7d",labels[j],total[h,j],lost[h,j]) cell(h,j,1)
+    return line cell(h,j,6) cell(h,j,2) cell(h,j,7) cell(h,j,3) cell(h,j,4) cell(h,j,5)
 }
-function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
-    n=count[h]<cols?count[h]:cols
-    if(room>=5) frame=frame "\n"
-    frame=frame sprintf("%s%-*s%s  ",cyan,namewidth,ip[h],reset)
-    if(error[h] || diagnostic[h]) { frame=frame red error[h] diagnostic[h] reset "\n"; return }
-    if(!n) { frame=frame "Waiting for probes" "\n"; return }
-    for(i=1;i<=n;i++) {
-        v=recent[h,(count[h]-n+i)%historyLimit]
-        values[i]=v
-        if(v>=0) good++
-        if(v>top) top=v
-    }
-    frame=frame sprintf("RTT (ms)   Peak %s   %d probes%s\n",good?sprintf("%.2f ms",top):"-",n,(tile>namewidth+57?", newest at right":""))
-    for(r=height;r>=0;r--) {
-        line=sprintf("%9.2f | ",step*r)
-        for(i=1;i<=n;i++) {
-            v=values[i]
-            bar=r==0?(v<0?"X":"."):(v>(r-1)*step?"#":" ")
-            line=line (bar==" "?" ":shade(v) bar reset) " "
+# Chart columns represent equal periods. Any loss takes precedence over the highest RTT.
+function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,top,i,x,v,bins,scale,r,line,u,k,seen,offset,bar,info) {
+    live=run[h]>=5?clockNow-outageStart[h]:0
+    down=downtime[h]+live
+    avail=elapsed>0 && count[h] && !error[h]?sprintf("%.2f%%",100*(1-(down>elapsed?elapsed:down)/elapsed)):"-"
+    sends=count[h]+((h in first)?high[h]-first[h]+1:0)
+    seen=age(h)
+    state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+    color=state=="UP"?green:state=="WAIT"?cyan:state=="LOSS"?yellow:red
+    card[1]=cyan ip[h] reset "  " color state reset "   LAST " (state=="UP"?sprintf("%.2fms",last[h]):"-") "   LOSS" percent(h,6) "   RUN " (run[h]+0) "/" (worst[h]+0)
+    side[1]=sprintf("Sent ~%d  Late %d",sends,late[h])
+    side[2]=sprintf("Received %d",count[h]-lost[h,6])
+    side[3]=sprintf("Lost %d",lost[h,6])
+    side[4]="Availability " avail
+    side[5]=sprintf("Outages %d",outages[h])
+    side[6]=sprintf("Down %.2fs",down)
+    side[7]=sprintf("Longest %.2fs",live>longest[h]?live:longest[h])
+    side[8]=run[h]>=5?"":"Last seen " seen
+    left=w-26
+    cols=left-10
+    if(error[h] || diagnostic[h]) info[2]=substr(error[h] diagnostic[h],1,left)
+    else if(run[h]>=5) {
+        info[2]=sprintf("Connection lost   %.2fs",live)
+        info[3]="Last successful RTT   " (prev[h]?sprintf("%.2f ms",prior[h]):"-")
+        info[4]="Consecutive loss   " run[h]
+        info[5]="Last seen   " seen
+    } else {
+        top=-1
+        for(i=removed[h,rangeId]+1;i<=count[h];i++) {
+            x=int((clockNow-stamp[h,i])*cols/span[rangeId])
+            if(x<0) x=0
+            if(x>=cols) x=cols-1
+            v=rtt[h,i]
+            if(v>top) top=v
+            if(!(x in bins) || v<0 || (bins[x]>=0 && v>bins[x])) bins[x]=v
         }
-        frame=frame line "\n"
+        scale=top>0?top*1.1:1
+        info[1]="RTT " labels[rangeId] "   Peak " (top>=0?sprintf("%.2f ms",top):"-")
+        for(r=height-2;r>=1;r--) {
+            line=sprintf("%7.2f |",scale*r/(height-2))
+            for(x=cols-1;x>=0;x--) {
+                if(!(x in bins)) { line=line " "; continue }
+                v=bins[x]
+                u=v<0?8:int(v/scale*(height-2)*8+0.5)-(r-1)*8
+                if(r==1 && u<1) u=1
+                bar=v<0?"█":glyph[u>8?8:u]
+                line=line (u>0?shade(v) bar reset:" ")
+            }
+            info[height-r]=line
+        }
+        info[height]=sprintf("         -%-*snow",cols-4,labels[rangeId])
     }
-    if(room>=4) {
-        frame=frame sprintf("Latest (ms):")
-        k=int((tile-12)/10)
-        if(k>n) k=n
-        for(i=n>k?n-k+1:1;i<=n;i++) frame=frame sprintf("%10s",values[i]<0?"LOSS":sprintf("%.2f",values[i]))
-        frame=frame "\n"
-    }
+    for(i=1;i<=height;i++) card[i+1]=pad(info[i],left) "  " side[i]
+    card[height+2]="Window    Probes   Lost    Loss     Min     Avg     Max  Jitter     P95     P99"
+    for(i=1;i<=6;i++) card[height+2+i]=statsRow(h,i)
 }
-function draw(    h,j,v,state,c,cols,start,m,blocks,limit,firstHost,lastHost) {
-    frame=""
-    heading=sprintf("%sPING UTIL%s  %gms interval  %gms timeout  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
-    if(width<96) heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
-    layout()
-    if(width<80) heading=sprintf("PING UTIL %02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60)
+# mawk counts UTF-8 bytes. Normalize blocks before measuring terminal cells.
+function pad(line,w,    plainText) {
+    plainText=line
+    gsub(/\033\[[0-9;]*m/,"",plainText)
+    gsub(/▁|▂|▃|▄|▅|▆|▇|█/,"x",plainText)
+    if(length(plainText)>w) return substr(plainText,1,w)
+    return line sprintf("%*s",w-length(plainText),"")
+}
+function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tally,state) {
+    heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
+    if(width<70) heading="PING UTIL"
+    locked=hosts>12 || width<80 || rows<20
+    mode=locked?"c":preferred
     if(mode=="c") { compactView(); return }
-    if(mode=="g") {
-        charts()
-        return
+    across=(width>=161 && hosts>1)?2:1
+    bands=(rows>=37 && hosts>across)?2:1
+    capacity=across*bands
+    pages=int((hosts+capacity-1)/capacity)
+    page=(page%pages+pages)%pages
+    start=page*capacity+1
+    for(i=1;i<=hosts;i++) {
+        state=error[i]||diagnostic[i]?"ISSUE":!count[i]?"WAIT":run[i]>=5?"DOWN":run[i]?"ISSUE":"UP"
+        tally[state]++
     }
-    cols=int((width-namewidth-2)/8)
-    if(cols<1) cols=1
-    blocks=3*int((6+cols-1)/cols)
-    limit=int((rows-5-2*blocks)/(blocks+1))
-    if(limit<1) limit=1
-    pages=int((hosts+limit-1)/limit)
-    page=(page+pages)%pages
-    firstHost=page*limit+1
-    lastHost=firstHost+limit-1
-    if(lastHost>hosts) lastHost=hosts
-    frame=pages>1?sprintf("STATS   %d/%d [b/n]\n\n",page+1,pages):"... collecting   - insufficient data\n\n"
-    frame=frame sprintf("%-*s  %-5s %9s %11s %8s",namewidth,"HOST","STATE","LAST ms","RUN/WORST","PROBES")
-    if(width>=namewidth+57) frame=frame sprintf(" %8s %8s","MIN","MAX")
-    frame=frame "\n"
-    for(h=firstHost;h<=lastHost;h++) {
-        frame=frame sprintf("%-*s  ",namewidth,ip[h])
-        if(error[h]) { frame=frame red "ERROR " reset error[h] "\n"; continue }
-        if(diagnostic[h]) { frame=frame yellow "WARN  " reset diagnostic[h] "\n"; continue }
-        v=last[h]
-        state=!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
-        c=!count[h]?cyan:run[h]>=5?red:run[h]?yellow:green
-        frame=frame sprintf("%s%-5s%s %s%9s%s %11s %8d",c,state,reset,shade(v),(!count[h]||v<0?"-":sprintf("%.2f",v)),reset,(run[h]+0) "/" (worst[h]+0),count[h])
-        if(width>=namewidth+57) frame=frame sprintf(" %8s %8s",prev[h]?sprintf("%.2f",low[h]):"-",prev[h]?sprintf("%.2f",peak[h]):"-")
-        frame=frame "\n"
-    }
-    for(m=1;m<=3;m++) for(start=1;start<=6;start+=cols) {
-        frame=frame sprintf("\n%-*s ",namewidth,(m==1?"PACKET LOSS":m==2?"AVG RTT ms":"JITTER ms"))
-        for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%8s",labels[j])
-        frame=frame "\n"
-        for(h=firstHost;h<=lastHost;h++) {
-            frame=frame sprintf("%-*s ",namewidth,ip[h])
-            for(j=start;j<=6 && j<start+cols;j++) frame=frame sprintf("%s",cell(h,j,m))
-            frame=frame "\n"
+    frame=sprintf("DASHBOARD  %d/%d [b/n]   UP %d  DOWN %d  WAIT %d  ISSUE %d   [t] %s\n",page+1,pages,tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"],labels[rangeId])
+    room=int((rows-3-(bands-1))/bands)
+    tile=int((width-1-2*(across-1))/across)
+    for(b=0;b<bands && start+b*across<=hosts;b++) {
+        if(b) frame=frame "\n"
+        for(c=0;c<across;c++) {
+            h=start+b*across+c
+            if(h>hosts) break
+            panel(h,tile,room-8)
+            for(i=1;i<=room;i++) band[i]=(c?band[i] "  ":"") pad(card[i],tile)
         }
+        for(i=1;i<=room;i++) frame=frame band[i] "\n"
     }
-
 }
 # Keep only the last displayed frame. Measurements continue while it is frozen.
 function show(    keys) {
-    keys=paused?"PAUSED  [p] resume  [q] quit":(locked?"":"[g] graph [s] stats [c] compact ") "[p] pause [q] quit"
-    if(width<104 && !locked && !paused) keys="[g/s/c] [p] pause [q] quit"
+    keys=paused?"PAUSED  [p] resume  [q] quit":(locked?"":mode=="c"?"[c] dashboard ":"[c] compact ") "[p] pause [q] quit"
     if(width<48) keys=paused?"PAUSED [p] [q]":"[p] [q]"
     if(tty) printf "\033[H\033[J"
     printf "%s  %s\n%s",heading,keys,frame
     fflush()
 }
 # Map 16-bit sequence numbers into the epoch nearest the latest probe.
-function ingest(h,seq,t,rtt,    n,k,j,estimate) {
+function ingest(h,seq,estimate,rtt,    n,k,j) {
     if(!(h in first)) first[h]=high[h]=seq
     n=seq+65536*int((high[h]-seq+32768)/65536)
     if(n-high[h]>32768) n-=65536
-    if(n<first[h]) return
-    estimate=t-(rtt<0?interval:rtt/1000)
+    # A late echo can arrive after its loss was finalized. Count it once.
+    if(n<first[h]) {
+        if(rtt>=0 && ((h SUBSEP seq) in missedSeq) && missedSeq[h,seq]==n) {
+            late[h]++
+            delete missedSeq[h,seq]
+        }
+        return
+    }
     # Bridge gaps from the next known timestamp, keeping late replies eligible.
     for(j=high[h]+1;j<n;j++) sent[h,j]=estimate-(n-j)*interval
     if(n>high[h]) high[h]=n
     k=h SUBSEP n
-    if(!(k in sent)) sent[k]=estimate
+    if(!(k in sent) || (rtt>=0 && !(k in reply))) sent[k]=estimate
+    if(rtt>=0 && rtt/1000>=timeout) delayed[k]=1
     if(rtt>=0 && rtt/1000<timeout && !(k in reply)) reply[k]=rtt
 }
 function flushhost(h,now,    k) {
     while(h in first && first[h]<=high[h]){
         k=h SUBSEP first[h]
         if(!(k in reply) && now<sent[k]+timeout) break
+        if(!(k in reply)) {
+            if(k in delayed) late[h]++
+            else missedSeq[h,first[h]%65536]=first[h]
+        }
+        delete delayed[k]
         record(h,(k in reply)?reply[k]:-1,sent[k])
         delete reply[k]; delete sent[k]; first[h]++
     }
 }
-$1~/^[gsc]$/ { if(!paused && !locked) { preferred=$1; page=0 }; next }
+$1=="c" { if(!paused && !locked) { preferred=preferred=="g"?"c":"g"; page=0 }; next }
+$1=="t" { if(!paused && mode=="g") rangeId=rangeId%5+1; next }
 $1=="f" { if(!paused && mode=="c") { filterId=filterId%5+1; page=0 }; next }
-$1~/^[nb]$/ { if(!paused && mode!="g") page+=($1=="n"?1:-1); next }
+$1~/^[nb]$/ { if(!paused) page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
     if(tty) printf "\033[0m\033[?25h\033[?1049l%s\n%s",heading,frame
@@ -475,10 +499,16 @@ $1=="q" {
 }
 $1=="size" { if($2>0) width=$2; if($3>0) rows=$3; next }
 $1=="tick" {
+    clockNow=$2
     if(!began) began=$2
     elapsed=$2-began
     for(i=1;i<=hosts;i++) { if(!error[i]) flushhost(i,$2); expire(i,$2) }
     if(!paused) { draw(); show() }
+    next
+}
+# Single-probe workers report actual start times and completed outcomes.
+$2=="RESULT" {
+    ingest($1,$3+0,$4+0,$5+0)
     next
 }
 $2=="ping:" {
@@ -494,8 +524,16 @@ match($0,/icmp_seq=[0-9]+/) {
     t=substr($2,2)+0
     if(!t) next
     delete diagnostic[$1]
-    if(match($0,/time[=<][0-9.]+ ms/)) ingest($1,seq,t,substr($0,RSTART+5)+0)
-    else ingest($1,seq,t,-1)
+    if(match($0,/time[=<][0-9.]+ ms/)) {
+        ms=substr($0,RSTART+5)+0
+        ingest($1,seq,t-ms/1000,ms)
+    } else if(index($0,"no answer yet for icmp_seq=")) {
+        # Only -O reports the preceding probe at the next send.
+        ingest($1,seq,t-interval,-1)
+    } else {
+        # An ICMP error can arrive immediately. Allow the full reply window.
+        ingest($1,seq,t,-1)
+    }
 }
 ')
 renderer=$!
@@ -505,9 +543,49 @@ trap resize WINCH
 resize
 trap 'exit 0' INT TERM HUP
 if (( tty )); then printf '\033[?1049h\033[?25l'; fi
+# With a long interval, -O would report a missing probe too late. Use
+# an explicit per-probe deadline and sleep only the remainder of the interval.
+spaced_probes() {
+    local id=$1 ip=$2 seq=0 child='' fd start remaining delay deadline line ms reason rc
+    trap 'if [[ $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 0' TERM INT HUP
+    printf -v deadline '%d.%03d' "$((timeout/1000))" "$((timeout%1000))"
+    while :; do
+        seq=$(((seq+1)%65536))
+        ms=-1 reason=''
+        start=$EPOCHREALTIME
+        exec {fd}< <(LC_ALL=C exec ping -n -c 1 -W "$deadline" "$ip" 2>&1 3>&-)
+        child=$!
+        while IFS= read -r line; do
+            if [[ $line =~ time[=\<]([0-9.]+)[[:space:]]ms ]]; then
+                ms=${BASH_REMATCH[1]}
+            elif [[ $line == ping:* ]]; then
+                reason=${line#ping: }
+            fi
+        done <&"$fd"
+        exec {fd}<&-
+        wait "$child"; rc=$?; child=''
+        if (( rc>1 )) || [[ $rc == 0 && $ms == -1 ]] || [[ $reason && $ms == -1 ]]; then
+            printf '%s ping: %s\n%s STOP\n' "$id" "${reason:-invalid ping result}" "$id" >&3
+            return
+        fi
+        printf '%s RESULT %d %s %s\n' "$id" "$seq" "$start" "$ms" >&3
+        remaining=$((interval*1000 - (${EPOCHREALTIME/./} - ${start/./})))
+        if (( remaining>0 )); then
+            printf -v delay '%d.%06d' "$((remaining/1000000))" "$((remaining%1000000))"
+            sleep "$delay" 3>&- &
+            child=$!
+            wait "$child"; child=''
+        fi
+    done
+}
 id=0
 for ip; do
     ((++id))
+    if (( interval>timeout )); then
+        spaced_probes "$id" "$ip" &
+        pids+=("$!")
+        continue
+    fi
     LC_ALL=C stdbuf -oL ping -n -D -O -i "$seconds" "$ip" \
         > >(while IFS= read -r line; do printf '%s %s\n' "$id" "$line" >&3; done
             printf '%s STOP ping stopped\n' "$id" >&3) 2>&1 3>&- &
@@ -518,7 +596,7 @@ while :; do
     if IFS= read -rsn1 -t 0.5 key; then
         case ${key,,} in
             q) printf 'q\n' >&3; saved=1; break ;;
-            g|s|c|p|n|b|f) printf '%s\n' "${key,,}" >&3 ;;
+            t|c|p|n|b|f) printf '%s\n' "${key,,}" >&3 ;;
         esac
     elif (( $? == 1 )); then
         sleep 0.5

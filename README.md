@@ -58,9 +58,32 @@ Put options before addresses. The defaults are 100 ms between probes per host an
 
 ## Controls
 
-- **g**, **s**, **c** select graphs, statistics or compact mode. Only compact mode is available above 12 targets or when graphs would be too small.
-- **f** cycles through All, Up, Down, Wait and Issue in compact mode. Issue includes transient loss, warnings and local errors. Status totals cover the whole selection. Loss percentages cover the session.
-- **b** and **n** move between pages.
+- **b** and **n** move to the previous and next page, wrapping at the ends. All targets continue to be monitored.
+- **c** switches between Dashboard and Compact. Dashboard shows up to four targets per page. A panel needs 80 columns and 20 rows. Two columns fit at 161 columns and two rows fit at 37 terminal rows. Above 12 targets or below the minimum panel size, only Compact is available.
+- **t** cycles the dashboard graphs through 10 seconds, 1 minute (default), 5 minutes, 15 minutes and 1 hour. The table always shows all six windows.
+- **f** cycles through All, Up, Down, Wait and Issue in Compact. Issue includes transient loss, warnings and local errors. Totals cover all targets. Compact shows host, state, last RTT and session loss, adding consecutive misses and time since last reply when space allows. `Never` means no successful reply this session.
 - **p** freezes or resumes the display while monitoring continues. **q** exits and leaves the displayed results in the terminal.
 
-Down means five consecutive missed replies. A device can be reachable even when ICMP replies are blocked.
+## Dashboard
+
+Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. A missed probe takes priority and fills the column in red. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
+
+After five consecutive misses, the graph is replaced in place with the current outage duration, last successful RTT, consecutive misses and last seen time. The session counters and statistics remain visible. The first successful reply restores the graph. Down only describes ICMP reachability.
+
+The header shows current and worst consecutive misses as RUN. Probes counts completed measurements. Lost counts missed probes within each window. Min and Max use successful RTTs.
+
+Each row covers the last 10 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour or the entire session. A window shows `...` until its duration has elapsed. A dash means insufficient data. Loss includes only completed probes. Average RTT, jitter and percentiles use successful replies only. Jitter averages the absolute differences between successive successful RTTs.
+
+**P95** and **P99** use the nearest rank. Sort the successful RTTs in ascending order and take the value at position `ceil(N × 0.95)` or `ceil(N × 0.99)`, counting from one. With fewer than 100 replies, P99 equals the largest RTT. Session percentiles retain a count per distinct RTT in memory.
+
+The counters next to the graph cover the session for that address.
+
+| Field | Meaning |
+|---|---|
+| Sent | PowerShell counts submitted probes. Bash estimates the count from observed sequence numbers (`~`). Probes still in flight may be missing. |
+| Received / Lost | Replies strictly below the timeout / completed misses, including replies at or above the timeout. |
+| Late | Observed late replies, counted once within Lost. The underlying ping command or API may stop listening at the deadline, so some late replies are unobservable. |
+| Last seen | Time since the most recent successful reply. |
+| Outages | Runs of at least five consecutive misses. Shorter runs affect packet loss only. |
+| Down / Longest | Total and longest outage in seconds, including any ongoing outage. On the fifth miss, the outage starts retroactively at the first missed probe. It ends at the send time of the first successful probe after the outage. |
+| Availability | Percentage of elapsed session time outside these outages. This estimates ICMP availability. |
