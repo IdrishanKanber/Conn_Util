@@ -4,6 +4,16 @@ Monitor known IP addresses in a terminal with Bash 5 and Linux iputils, or Power
 
 ## Select hosts
 
+Pass individual IP addresses directly. IPv4 CIDR and range filters apply only to addresses from an inventory or saved results file. Without either file, the utility rejects range selectors before starting any probes.
+
+### Saved results
+
+Use `./ping-util.sh -r results.txt` or `./ping-util.ps1 -Results results.txt` to import saved text lines such as `[+] Aktif: 192.168.1.10` and `[-] DOWN: 192.168.1.24`. The labels UP and Pasif also work. Add `-l` to preview addresses. Combine with `-f hosts.txt` to include known addresses absent from the report. Filters apply to the combined list.
+
+Status comes from new measurements. Missing addresses in a positive-only report have unknown status. After five consecutive misses, the graph view replaces that host’s chart with a DOWN row and a miss count. Monitoring continues and the next reply restores the chart. In compact mode press **f** twice from ALL to show only DOWN hosts.
+
+### File inventory
+
 Pass literal addresses directly or use a text inventory with one address per line. Blank lines and comments starting with `#` are ignored.
 
 Example `hosts.txt`

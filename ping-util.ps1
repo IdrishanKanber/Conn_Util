@@ -5,6 +5,7 @@ param(
     [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=100,
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
     [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
+    [Alias('r')][ValidateNotNullOrEmpty()][string]$Results,
     [Alias('m')][ValidateRange(1,2147483647)][int]$MaxHosts=64,
     [Alias('l')][switch]$ListOnly,
     [Parameter(Position=0,ValueFromRemainingArguments)]
@@ -33,7 +34,6 @@ function Select-Inventory {
     $exact=[Collections.Generic.HashSet[string]]::new()
     $ranges=[Collections.Generic.List[object]]::new()
     foreach ($selector in $Targets) {
-        if (!$Inventory -and $selector -match '[-/]') { throw 'CIDR and range filters require -Inventory hosts.txt' }
         if ($selector.Contains('/')) {
             $addr,$bits=$selector.Split('/',2)
             if ($bits -notmatch '^(0|[1-9]|[12][0-9]|3[0-2])$') { throw "Invalid CIDR: $selector" }
@@ -50,7 +50,20 @@ function Select-Inventory {
             $ranges.Add(@{Low=$low;High=$high})
         } else { [void]$exact.Add((Get-AddressKey $selector)) }
     }
-    $source=if ($Inventory) { Get-Content -LiteralPath $Inventory } else { $Targets }
+    $source=if ($Inventory -or $Results) {
+        if ($Results) {
+            foreach ($entry in (Get-Content -LiteralPath $Results)) {
+                if ($entry -cmatch '^\s*\[[^\]]+\]\s*(?:Aktif|DOWN|UP|Pasif):\s*(\S+)\s*$') {
+                    $null=Get-AddressKey $Matches[1]
+                    $Matches[1]
+                }
+            }
+        }
+        if ($Inventory) { Get-Content -LiteralPath $Inventory }
+    } else {
+        if ($ranges.Count) { throw 'CIDR and range filters require -Inventory hosts.txt or -Results results.txt' }
+        $Targets
+    }
     foreach ($line in $source) {
         $text=($line -split '#',2)[0].Trim()
         if (!$text) { continue }
@@ -65,7 +78,7 @@ function Select-Inventory {
     }
 }
 $chosen=@(Select-Inventory)
-if (!$chosen.Count) { throw 'No matching hosts. Supply IPs or -Inventory hosts.txt' }
+if (!$chosen.Count) { throw 'No matching hosts. Check the input file and filters or supply explicit addresses.' }
 if ($ListOnly) { $chosen; return }
 if ($chosen.Count -gt $MaxHosts) { throw "Selected $($chosen.Count) hosts, exceeding -MaxHosts $MaxHosts. Narrow the inventory selection." }
 $Targets=$chosen
@@ -207,17 +220,25 @@ function Get-Dashboard([long]$now) {
     $lines=[Collections.Generic.List[string]]::new()
     if ($mode -eq 'C') { return (Get-Compact $now) -join "`n" }
     if ($mode -eq 'G') {
+        $offline=[Collections.Generic.List[string]]::new()
+        $plotted=@(foreach ($s in $states) {
+            if (!$s.Error -and $s.Run -ge 5) {
+                $label=if ($colors) { "`e[91mDOWN`e[0m" } else { 'DOWN' }
+                $offline.Add("$label  $($s.Name.PadRight($nameWidth))  $($s.Run) missed")
+            } else { $s }
+        })
+        if (!$plotted.Count) { return $offline -join "`n" }
         $grids=1
-        while ($grids -lt $across -and ($grids*$down -lt $states.Count -or ($states.Count -gt 2 -and $grids*$grids -lt $states.Count))) { $grids++ }
-        $bands=[Math]::Ceiling($states.Count/$grids)
-        $room=[int][Math]::Floor(($rows-3)/$bands)
+        while ($grids -lt $across -and ($grids*$down -lt $plotted.Count -or ($plotted.Count -gt 2 -and $grids*$grids -lt $plotted.Count))) { $grids++ }
+        $bands=[Math]::Ceiling($plotted.Count/$grids)
+        $room=[int][Math]::Floor(($rows-3-$offline.Count)/$bands)
         $tile=[int][Math]::Floor(($width+1)/$grids)-2
         $cols=[Math]::Clamp([int][Math]::Floor(($tile-12)/2),1,$historyLimit)
         # Reserve the host label, baseline, latest readings and a separating row.
         $height=[Math]::Max(0,$room-2-[int]($room -ge 4)-[int]($room -ge 5))
         # Use one scale across hosts so equal RTTs draw equal bars.
         $peak=0.0
-        foreach ($s in $states) {
+        foreach ($s in $plotted) {
             $values=$s.Recent.ToArray()
             for ($i=[Math]::Max(0,$values.Length-$cols); $i -lt $values.Length; $i++) {
                 $peak=[Math]::Max($peak,$values[$i])
@@ -230,11 +251,11 @@ function Get-Dashboard([long]$now) {
                 if ($step*$height*$factor -ge $peak) { $step*=$factor; break }
             }
         }
-        for ($start=0; $start -lt $states.Count; $start+=$grids) {
+        for ($start=0; $start -lt $plotted.Count; $start+=$grids) {
             $band=[string[]]::new($room)
-            $end=[Math]::Min($states.Count,$start+$grids)
+            $end=[Math]::Min($plotted.Count,$start+$grids)
             for ($i=$start; $i -lt $end; $i++) {
-                $chart=@(Show-Graph $states[$i] $room $height $step $cols)
+                $chart=@(Show-Graph $plotted[$i] $room $height $step $cols)
                 for ($r=0; $r -lt $room; $r++) {
                     $part=[string]$chart[$r]
                     $plain=$part -replace '\x1b\[[0-9;]*m',''
@@ -245,6 +266,7 @@ function Get-Dashboard([long]$now) {
             }
             $lines.AddRange($band)
         }
+        $lines.AddRange($offline)
         $lines.Add('            # latency   . reply   X loss')
         return ($lines -join "`n")
     }

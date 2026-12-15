@@ -4,17 +4,18 @@ set -u
 export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
 usage() {
-    echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [IP | IPv4-CIDR | IPv4-range ...]"
-    echo "With -f, select listed addresses only. -l previews the selection without pinging."
+    echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [-r results.txt] [IP | IPv4-CIDR | IPv4-range ...]"
+    echo "CIDR and range filters require -f hosts.txt or -r results.txt. -l previews the selection without pinging."
 }
 fail() { echo "$*" >&2; exit 2; }
-interval=100 timeout=1000 limit=64 file='' preview=0
-while getopts ':i:t:m:f:lh' opt; do
+interval=100 timeout=1000 limit=64 file='' report='' preview=0
+while getopts ':i:t:m:f:r:lh' opt; do
     case $opt in
         i) interval=$OPTARG ;;
         t) timeout=$OPTARG ;;
         m) limit=$OPTARG ;;
         f) file=$OPTARG; [[ $file ]] || fail 'Missing inventory path' ;;
+        r) report=$OPTARG; [[ $report ]] || fail "Missing results path" ;;
         l) preview=1 ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -24,7 +25,7 @@ shift $((OPTIND-1))
 for number in "$interval" "$timeout" "$limit"; do
     [[ $number =~ ^[1-9][0-9]{0,9}$ ]] && (( number <= 2147483647 )) || fail "Invalid positive integer: $number"
 done
-if [[ ! $file && $# == 0 ]]; then usage >&2; exit 2; fi
+if [[ ! $file && ! $report && $# == 0 ]]; then usage >&2; exit 2; fi
 
 # Compare numeric IPv4 bounds against inventory entries. Never expand a selector.
 ipv4() {
@@ -66,34 +67,32 @@ address_key() {
 
 declare -A exact=() seen=()
 declare -a lower=() upper=() selected=()
-if [[ $file ]]; then
-    [[ -f $file && -r $file ]] || fail "Cannot read inventory: $file"
-    for selector; do
-        case $selector in
-            */*)
-                bits=${selector#*/}
-                [[ $bits =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] && ipv4 "${selector%/*}" || fail "Invalid CIDR: $selector"
-                block=$((1 << (32-bits)))
-                low=$((value / block * block))
-                lower+=("$low"); upper+=("$((low+block-1))") ;;
-            *-*)
-                left=${selector%%-*}; right=${selector#*-}
-                ipv4 "$left" || fail "Invalid range: $selector"
-                low=$value
-                [[ $right == *.* ]] || right=${left%.*}.$right
-                ipv4 "$right" && (( value >= low )) || fail "Invalid range: $selector"
-                lower+=("$low"); upper+=("$value") ;;
-            *) address_key "$selector"; exact[$key]=1 ;;
-        esac
-    done
-fi
+if [[ $file && ( ! -f $file || ! -r $file ) ]]; then fail "Cannot read inventory: $file"; fi
+for selector; do
+    case $selector in
+        */*)
+            bits=${selector#*/}
+            [[ $bits =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] && ipv4 "${selector%/*}" || fail "Invalid CIDR: $selector"
+            block=$((1 << (32-bits)))
+            low=$((value / block * block))
+            lower+=("$low"); upper+=("$((low+block-1))") ;;
+        *-*)
+            left=${selector%%-*}; right=${selector#*-}
+            ipv4 "$left" || fail "Invalid range: $selector"
+            low=$value
+            [[ $right == *.* ]] || right=${left%.*}.$right
+            ipv4 "$right" && (( value >= low )) || fail "Invalid range: $selector"
+            lower+=("$low"); upper+=("$value") ;;
+        *) address_key "$selector"; exact[$key]=1 ;;
+    esac
+done
 filters=$#
 consider() {
     local ip=$1 j matched=0
     address_key "$ip"
     [[ ${seen[$key]+yes} ]] && return
     seen[$key]=1
-    if [[ $file && $filters != 0 && ! ${exact[$key]+yes} ]]; then
+    if [[ $filters != 0 && ! ${exact[$key]+yes} ]]; then
         if [[ $key != :* ]]; then
             for j in "${!lower[@]}"; do
                 if (( key>=lower[j] && key<=upper[j] )); then matched=1; break; fi
@@ -103,6 +102,16 @@ consider() {
     fi
     selected+=("$ip")
 }
+# Import explicit addresses only. Historical labels never override live measurements.
+if [[ $report ]]; then
+    [[ -f $report && -r $report ]] || fail "Cannot read results: $report"
+    pattern='^[[:space:]]*([[][^]]+[]])[[:space:]]*(Aktif|DOWN|UP|Pasif):[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+    while IFS= read -r line || [[ $line ]]; do
+        if [[ $line =~ $pattern ]]; then
+            consider "${BASH_REMATCH[3]}"
+        fi
+    done < "$report"
+fi
 if [[ $file ]]; then
     while IFS= read -r line || [[ $line ]]; do
         read -r ip extra <<< "${line%%#*}"
@@ -110,11 +119,9 @@ if [[ $file ]]; then
         [[ ! $extra ]] || fail "Expected one IP per line: $line"
         [[ ! $ip ]] || consider "$ip"
     done < "$file"
-else
-    for ip; do
-        [[ $ip != *[/-]* ]] || fail 'CIDR and range filters require -f hosts.txt'
-        consider "$ip"
-    done
+elif [[ ! $report ]]; then
+    (( ${#lower[@]} == 0 )) || fail 'CIDR and range filters require -f hosts.txt or -r results.txt'
+    for ip; do consider "$ip"; done
 fi
 (( ${#selected[@]} )) || fail 'No matching hosts'
 set -- "${selected[@]}"
@@ -214,15 +221,23 @@ function cell(h,j,m,    n,v) {
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
 # Each chart gets 55 columns plus a gutter and 12 rows plus a blank line.
-function layout(    across,down) {
+function layout(    across,down,h) {
     across=int((width+1)/57)
     down=int((rows-2)/13)
     locked=(hosts>12 || across*down<hosts || down<1)
     mode=locked?"c":preferred
     if(locked) return
+    plotted=0
+    downList=""
+    for(h=1;h<=hosts;h++) {
+        if(run[h]>=5 && !error[h] && !diagnostic[h])
+            downList=downList sprintf("%sDOWN%s  %-*s  %d missed\n",red,reset,namewidth,ip[h],run[h])
+        else plot[++plotted]=h
+    }
+    if(!plotted) return
     grids=1
-    while(grids<across && (grids*down<hosts || (hosts>2 && grids*grids<hosts))) grids++
-    bands=int((hosts+grids-1)/grids)
+    while(grids<across && (grids*down<plotted || (plotted>2 && grids*grids<plotted))) grids++
+    bands=int((plotted+grids-1)/grids)
     tile=int((width+1)/grids)-2
 }
 function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group) {
@@ -269,10 +284,10 @@ function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,h
 # Compose the row of charts without counting ANSI color codes as columns.
 function gridBand(start,room,    h,end,r,n,lines,plainText,part,band) {
     end=start+grids-1
-    if(end>hosts) end=hosts
+    if(end>plotted) end=plotted
     for(h=start;h<=end;h++) {
         frame=""
-        chart(h,room)
+        chart(plot[h],room)
         n=split(frame,lines,"\n")
         for(r=1;r<=room;r++) {
             part=r<n?lines[r]:""
@@ -288,15 +303,17 @@ function gridBand(start,room,    h,end,r,n,lines,plainText,part,band) {
     return frame
 }
 # One common scale for the visible probes of all destinations.
-function charts(    h,i,n,v,peak,room,output) {
-    room=int((rows-3)/bands)
+function charts(    h,i,n,v,peak,room,output,j) {
+    if(!plotted) { frame=downList; return }
+    room=int((rows-3-(hosts-plotted))/bands)
     cols=int((tile-12)/2)
     if(cols>historyLimit) cols=historyLimit
     if(cols<1) cols=1
     # Reserve the host label, baseline, latest readings and a separating row.
     height=room-2-(room>=4)-(room>=5)
     if(height<1) height=1
-    for(h=1;h<=hosts;h++) {
+    for(j=1;j<=plotted;j++) {
+        h=plot[j]
         n=count[h]<cols?count[h]:cols
         for(i=1;i<=n;i++) {
             v=recent[h,(count[h]-n+i)%historyLimit]
@@ -306,8 +323,8 @@ function charts(    h,i,n,v,peak,room,output) {
     step=peak>0?0.01:1
     while(step*height*10<peak) step*=10
     if(step*height<peak) step*=(2*step*height>=peak?2:3*step*height>=peak?3:5*step*height>=peak?5:10)
-    for(h=1;h<=hosts;h+=grids) output=output gridBand(h,room)
-    frame=output
+    for(h=1;h<=plotted;h+=grids) output=output gridBand(h,room)
+    frame=output downList
     frame=frame "            # latency   . reply   X loss" "\n"
 }
 function chart(h,room,    n,i,v,top,r,line,values,bar,good,k) {
