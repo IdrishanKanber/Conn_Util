@@ -184,28 +184,29 @@ function Get-Shade($v) {
     if ($v -ge 150) {91} elseif ($v -ge 80) {'38;5;208'} elseif ($v -ge 30) {93} else {92}
 }
 function Get-State($s) {
-    if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Run -ge 5) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
+    if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Offline) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
 }
 function Get-Age($s,$now) {
     if ($s.Seen -lt 0) { return 'Never' }
     '{0:F2}s' -f ([Math]::Max([long]0,($now-$s.Seen))/1000)
 }
-function Get-Compact([long]$now) {
+function Get-Compact([long]$now,[switch]$Final) {
     $tally=@{UP=0; DOWN=0; WAIT=0; ISSUE=0}
     $visible=@(foreach ($s in $states) {
         $s.State=Get-State $s
         $group=if ($s.State -in 'LOSS','ERROR') {'ISSUE'} else {$s.State}
         $tally[$group]++
-        if (!$filterId -or $filters[$filterId] -eq $group) { $s }
+        if ($Final -or !$filterId -or $filters[$filterId] -eq $group) { $s }
     })
     $extra=$width -ge $nameWidth+43
     $across=[Math]::Clamp([int][Math]::Floor(($width+1)/($nameWidth+27+16*[int]$extra)),1,$states.Count)
-    $depth=[Math]::Max(1,$rows-5)
+    $depth=if ($Final) { $states.Count } else { [Math]::Max(1,$rows-5) }
     $size=$across*$depth
     $pages=[Math]::Max(1,[int][Math]::Ceiling($visible.Count/$size))
     $script:page=($page+$pages)%$pages
     $start=$page*$size
-    $title="COMPACT  $($states.Count) hosts   [f] $($filters[$filterId])"
+    $title="COMPACT  $($states.Count) hosts"
+    if (!$Final) { $title+="   [f] $($filters[$filterId])" }
     if ($pages -gt 1) { $title+="   $($page+1)/$pages [b/n]" }
     $title
     "UP $($tally.UP)  DOWN $($tally.DOWN)  WAIT $($tally.WAIT)  ISSUE $($tally.ISSUE)"
@@ -242,17 +243,24 @@ function Add-Probe($s,[long]$at,[long]$ms) {
     if ($ms -ge 0 -and $ms -lt $TimeoutMs) {
         $v=$ms
         $s.Seen=$at+$ms
-        if ($s.Run -ge 5) {
-            $duration=$at-$s.OutageStart
+        if ($s.Offline) { $s.Recovery++ }
+        if ($s.Recovery -eq 5) {
+            $s.Offline=$false
+            $s.Recovery=0
+            $duration=$s.Seen-$s.OutageStart
             $s.Down+=$duration
             $s.Longest=[Math]::Max([long]$s.Longest,$duration)
         }
         $s.Run=0
     } else {
         if ($ms -ge $TimeoutMs) { $s.Late++ }
-        if (!$s.Run) { $s.OutageStart=$at }
-        if ($s.Run -eq 4) { $s.Outages++ }
+        $s.Recovery=0
+        if (!$s.Offline -and !$s.Run) { $s.OutageStart=$at }
         $s.Run++; $s.Worst=[Math]::Max($s.Worst,$s.Run)
+        if (!$s.Offline -and $s.Run -eq 5) {
+            $s.Offline=$true
+            $s.Outages++
+        }
     }
     $s.Last=$v
     $sample=@{At=$at; Rtt=[double]$v}
@@ -260,7 +268,7 @@ function Add-Probe($s,[long]$at,[long]$ms) {
 }
 function Get-Panel($s,$tile,$height,[long]$now) {
     $session=$s.Windows[5]
-    $live=if ($s.Run -ge 5) { $now-$s.OutageStart } else { 0 }
+    $live=if ($s.Offline) { $now-$s.OutageStart } else { 0 }
     $down=$s.Down+$live
     $avail=if ($now -and $session.Total -and !$s.Error) { '{0:F2}%' -f (100*(1-$down/$now)) } else { '-' }
     $seen=Get-Age $s $now
@@ -279,13 +287,13 @@ function Get-Panel($s,$tile,$height,[long]$now) {
         "Outages $($s.Outages)"
         'Down {0:F2}s' -f ($down/1000)
         'Longest {0:F2}s' -f ([Math]::Max([long]$s.Longest,[long]$live)/1000)
-        if ($s.Run -lt 5) { "Last seen $seen" }
+        if (!$s.Offline) { "Last seen $seen" }
     )
     $left=$tile-26
     $info=[string[]]::new($height)
     if ($s.Error) {
         $info[1]=$s.Error.Substring(0,[Math]::Min($left,$s.Error.Length))
-    } elseif ($s.Run -ge 5) {
+    } elseif ($s.Offline) {
         $info[1]='Connection lost   {0:F2}s' -f ($live/1000)
         $previous=if ($session.Good) { '{0:F2} ms' -f $session.Previous } else { '-' }
         $info[2]="Last successful RTT   $previous"
@@ -395,7 +403,7 @@ $states=@(foreach ($target in $Targets) {
         Name=$target; Address=$address; Pending=[Collections.Generic.Queue[object]]::new()
         Windows=@(foreach ($ms in 10000,60000,300000,900000,3600000,0) { [PingWindow]::new($ms) })
         Sent=0; Late=0; Seen=-1; Outages=0; OutageStart=0; Down=0; Longest=0
-        Run=0; Worst=0; Last=-1; Error=''
+        Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''
     }
 })
 $screen=![Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal
@@ -403,14 +411,19 @@ $colors=$screen -and !$env:NO_COLOR
 $width=if ($screen) { [Console]::WindowWidth } else {100}
 $clock=[Diagnostics.Stopwatch]::StartNew()
 $sendAt=$refreshAt=0
-$paused=$keepFrame=$false
+$paused=$false
+$interactive=![Console]::IsInputRedirected
+if ($interactive) { $priorCtrlC=[Console]::TreatControlCAsInput }
 $frame=$heading=''
 try {
+    if ($interactive) { [Console]::TreatControlCAsInput=$true }
     if ($screen) { [Console]::Write("`e[?1049h`e[?25l") }
     while ($true) {
-        if (![Console]::IsInputRedirected -and [Console]::KeyAvailable) {
-            $key=[Console]::ReadKey($true).Key
-            if ($key -eq 'Q') { $keepFrame=$true; break }
+        if ($interactive -and [Console]::KeyAvailable) {
+            $inputKey=[Console]::ReadKey($true)
+            $key=$inputKey.Key
+            if ($key -eq 'Q' -or $inputKey.KeyChar -eq [char]3 -or
+                ($key -eq 'C' -and ($inputKey.Modifiers -band [ConsoleModifiers]::Control))) { break }
             if ($key -eq 'P') {
                 $paused=!$paused
                 if ($paused) {
@@ -475,6 +488,10 @@ try {
     }
 } finally {
     if ($screen) { [Console]::Write("`e[0m`e[?25h`e[?1049l") }
-    if ($keepFrame -and $frame) { [Console]::WriteLine("$heading`n$frame") }
+    if ($interactive) { [Console]::TreatControlCAsInput=$priorCtrlC }
     foreach ($s in $states) { foreach ($p in $s.Pending) { $p.Client.Dispose() } }
+    $now=$clock.ElapsedMilliseconds
+    $duration='{0:00}:{1:00}:{2:00}' -f [Math]::Floor($now/3600000),[Math]::Floor($now/60000%60),[Math]::Floor($now/1000%60)
+    [Console]::WriteLine("PING UTIL  ${IntervalMs}ms / ${TimeoutMs}ms  $duration")
+    [Console]::WriteLine((Get-Compact $now -Final) -join "`n")
 }

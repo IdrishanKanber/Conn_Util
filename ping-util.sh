@@ -165,18 +165,24 @@ tty=0
 width=$(tput cols 2>/dev/null || echo 100)
 pids=()
 cleanup() {
-    trap - EXIT INT TERM HUP
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ ${terminal_state:-} ]]; then stty "$terminal_state"; fi
+    # Queue the snapshot before shutting down workers, which emit STOP on exit.
+    if [[ ${summary:-0} == 1 ]]; then
+        printf 'q %s\n' "$EPOCHREALTIME" >&3
+    fi
     if (( ${#pids[@]} )); then
         kill "${pids[@]}" 2>/dev/null
         wait "${pids[@]}" 2>/dev/null
     fi
     exec 3>&-
     wait "$renderer" 2>/dev/null
-    if (( tty && ! ${saved:-0} )); then printf '\033[0m\033[?25h\033[?1049l'; fi
+    if (( tty && ! ${summary:-0} )); then printf '\033[0m\033[?25h\033[?1049l'; fi
 }
 
 # One event stream keeps all hosts on the same refresh clock.
-exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
+exec 3> >(trap '' INT; exec awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
@@ -218,17 +224,27 @@ function record(h,v,t,    n,j,d,duration) {
     }
     if(v>=0) { prior[h]=v; prev[h]=n }
     last[h]=v
-    if(v<0 && !run[h]) outageStart[h]=t
-    if(v>=0) {
+    # The outage remains active across partial recoveries, even when RUN is zero.
+    if(v<0) {
+        recovery[h]=0
+        if(!offline[h] && !run[h]) outageStart[h]=t
+        run[h]++
+        if(run[h]>worst[h]) worst[h]=run[h]
+        if(!offline[h] && run[h]==5) {
+            offline[h]=1
+            outages[h]++
+        }
+    } else {
+        run[h]=0
         lastSeen[h]=t+v/1000
-        if(run[h]>=5) {
-            duration=t-outageStart[h]
+        if(offline[h] && ++recovery[h]==5) {
+            duration=lastSeen[h]-outageStart[h]
             downtime[h]+=duration
             if(duration>longest[h]) longest[h]=duration
+            offline[h]=0
+            recovery[h]=0
         }
-    } else if(run[h]==4) outages[h]++
-    run[h]=(v<0 ? run[h]+1 : 0)
-    if(run[h]>worst[h]) worst[h]=run[h]
+    }
 }
 # Each window advances its own cursor. Only session counters survive an hour.
 function expire(h,now,    j,n,v,pos,tail) {
@@ -298,10 +314,10 @@ function cell(h,j,m,    n,v) {
     v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
-function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group,extra) {
+function compactView(final,    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group,extra) {
     num=0
     for(h=1;h<=hosts;h++) {
-        state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+        state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":offline[h]?"DOWN":run[h]?"LOSS":"UP"
         status[h]=state
         group=state~/^(ERROR|WARN|LOSS)$/?"ISSUE":state
         tally[group]++
@@ -311,13 +327,13 @@ function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,h
     across=int((width+1)/(namewidth+27+extra*16))
     if(across<1) across=1
     if(across>hosts) across=hosts
-    depth=rows-5
+    depth=final?hosts:rows-5
     if(depth<1) depth=1
     size=depth*across
     pages=num?int((num+size-1)/size):1
     page=(page+pages)%pages
     start=page*size
-    frame=sprintf("COMPACT  %d hosts   [f] %s",hosts,filters[filterId])
+    frame=sprintf("COMPACT  %d hosts",hosts) (final?"":"   [f] " filters[filterId])
     if(pages>1) frame=frame sprintf("   %d/%d [b/n]",page+1,pages)
     frame=frame "\n"
     frame=frame sprintf("UP %d  DOWN %d  WAIT %d  ISSUE %d\n",tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"])
@@ -354,12 +370,12 @@ function statsRow(h,j,    line) {
 }
 # Chart columns represent equal periods. Any loss takes precedence over the highest RTT.
 function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,top,i,x,v,bins,scale,r,line,u,k,seen,offset,bar,info) {
-    live=run[h]>=5?clockNow-outageStart[h]:0
+    live=offline[h]?clockNow-outageStart[h]:0
     down=downtime[h]+live
     avail=elapsed>0 && count[h] && !error[h]?sprintf("%.2f%%",100*(1-(down>elapsed?elapsed:down)/elapsed)):"-"
     sends=count[h]+((h in first)?high[h]-first[h]+1:0)
     seen=age(h)
-    state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+    state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":offline[h]?"DOWN":run[h]?"LOSS":"UP"
     color=state=="UP"?green:state=="WAIT"?cyan:state=="LOSS"?yellow:red
     card[1]=cyan ip[h] reset "  " color state reset "   LAST " (state=="UP"?sprintf("%.2fms",last[h]):"-") "   LOSS" percent(h,6) "   RUN " (run[h]+0) "/" (worst[h]+0)
     side[1]=sprintf("Sent ~%d  Late %d",sends,late[h])
@@ -369,11 +385,11 @@ function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,t
     side[5]=sprintf("Outages %d",outages[h])
     side[6]=sprintf("Down %.2fs",down)
     side[7]=sprintf("Longest %.2fs",live>longest[h]?live:longest[h])
-    side[8]=run[h]>=5?"":"Last seen " seen
+    side[8]=offline[h]?"":"Last seen " seen
     left=w-26
     cols=left-10
     if(error[h] || diagnostic[h]) info[2]=substr(error[h] diagnostic[h],1,left)
-    else if(run[h]>=5) {
+    else if(offline[h]) {
         info[2]=sprintf("Connection lost   %.2fs",live)
         info[3]="Last successful RTT   " (prev[h]?sprintf("%.2f ms",prior[h]):"-")
         info[4]="Consecutive loss   " run[h]
@@ -429,7 +445,7 @@ function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tal
     page=(page%pages+pages)%pages
     start=page*capacity+1
     for(i=1;i<=hosts;i++) {
-        state=error[i]||diagnostic[i]?"ISSUE":!count[i]?"WAIT":run[i]>=5?"DOWN":run[i]?"ISSUE":"UP"
+        state=error[i]||diagnostic[i]?"ISSUE":!count[i]?"WAIT":offline[i]?"DOWN":run[i]?"ISSUE":"UP"
         tally[state]++
     }
     frame=sprintf("DASHBOARD  %d/%d [b/n]   UP %d  DOWN %d  WAIT %d  ISSUE %d   [t] %s\n",page+1,pages,tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"],labels[rangeId])
@@ -494,8 +510,16 @@ $1=="f" { if(!paused && mode=="c") { filterId=filterId%5+1; page=0 }; next }
 $1~/^[nb]$/ { if(!paused) page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
-    if(tty) printf "\033[0m\033[?25h\033[?1049l%s\n%s",heading,frame
-    fflush(); next
+    clockNow=$2
+    elapsed=began?clockNow-began:0
+    for(i=1;i<=hosts;i++) if(!error[i]) flushhost(i,clockNow)
+    filterId=1
+    page=0
+    compactView(1)
+    if(tty) printf "\033[0m\033[?25h\033[?1049l"
+    printf "PING UTIL  %gms / %gms  %02d:%02d:%02d\n%s",interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60,frame
+    fflush()
+    next
 }
 $1=="size" { if($2>0) width=$2; if($3>0) rows=$3; next }
 $1=="tick" {
@@ -539,9 +563,14 @@ match($0,/icmp_seq=[0-9]+/) {
 renderer=$!
 resize() { printf 'size %s %s\n' "$(tput cols 2>/dev/null || echo 100)" "$(tput lines 2>/dev/null || echo 24)" >&3; }
 trap cleanup EXIT
+# Read Ctrl+C as a key so the terminal does not interrupt the renderer or ping workers.
+if [[ -t 0 ]]; then
+    terminal_state=$(stty -g) && stty intr undef
+fi
 trap resize WINCH
 resize
-trap 'exit 0' INT TERM HUP
+trap 'summary=1; exit 0' INT
+trap 'exit 0' TERM HUP
 if (( tty )); then printf '\033[?1049h\033[?25l'; fi
 # With a long interval, -O would report a missing probe too late. Use
 # an explicit per-probe deadline and sleep only the remainder of the interval.
@@ -595,7 +624,7 @@ while :; do
     printf 'tick %s\n' "$EPOCHREALTIME" >&3 || exit 1
     if IFS= read -rsn1 -t 0.5 key; then
         case ${key,,} in
-            q) printf 'q\n' >&3; saved=1; break ;;
+            q|$'\003') summary=1; break ;;
             t|c|p|n|b|f) printf '%s\n' "${key,,}" >&3 ;;
         esac
     elif (( $? == 1 )); then

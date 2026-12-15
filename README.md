@@ -10,7 +10,7 @@ Pass individual IP addresses, IPv4 CIDRs, or IPv4 ranges directly to monitor all
 
 Use `./ping-util.sh -r results.txt` or `./ping-util.ps1 -Results results.txt` to import saved text lines such as `[+] Aktif: 192.168.1.10` and `[-] DOWN: 192.168.1.24`. The labels UP and Pasif also work. Add `-l` to preview addresses. Combine with `-f hosts.txt` to include known addresses absent from the report. Filters apply to the combined list.
 
-Status comes from new measurements. Missing addresses in a positive-only report have unknown status. After five consecutive misses, the graph view replaces that host’s chart with a DOWN row and a miss count. Monitoring continues and the next reply restores the chart. In compact mode press **f** twice from ALL to show only DOWN hosts.
+Status comes from new measurements. Missing addresses in a positive-only report have unknown status. After five consecutive misses, the graph view replaces that host’s chart with a DOWN row and a miss count. Monitoring continues and five consecutive successful replies restore the chart. In compact mode press **f** twice from ALL to show only DOWN hosts.
 
 ### File inventory
 
@@ -62,13 +62,13 @@ Put options before addresses. The defaults are 100 ms between probes per host an
 - **c** switches between Dashboard and Compact. Dashboard shows up to four targets per page. A panel needs 80 columns and 20 rows. Two columns fit at 161 columns and two rows fit at 37 terminal rows. Above 12 targets or below the minimum panel size, only Compact is available.
 - **t** cycles the dashboard graphs through 10 seconds, 1 minute (default), 5 minutes, 15 minutes and 1 hour. The table always shows all six windows.
 - **f** cycles through All, Up, Down, Wait and Issue in Compact. Issue includes transient loss, warnings and local errors. Totals cover all targets. Compact shows host, state, last RTT and session loss, adding consecutive misses and time since last reply when space allows. `Never` means no successful reply this session.
-- **p** freezes or resumes the display while monitoring continues. **q** exits and leaves the displayed results in the terminal.
+- **p** freezes or resumes the display while monitoring continues. **q** and **Ctrl+C** exit and print a compact summary of all targets using the latest processed measurements. The summary ignores the current page, filter and pause state. Pending probes are not counted as lost.
 
 ## Dashboard
 
 Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. A missed probe takes priority and fills the column in red. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
 
-After five consecutive misses, the graph is replaced in place with the current outage duration, last successful RTT, consecutive misses and last seen time. The session counters and statistics remain visible. The first successful reply restores the graph. Down only describes ICMP reachability.
+After five consecutive misses, the graph is replaced in place with the current outage duration, last successful RTT, consecutive misses and last seen time. The session counters and statistics remain visible. The host stays DOWN until five consecutive successful replies restore the graph. A miss resets the successful reply count without starting a new outage. Successful replies still count toward RTT and packet statistics. Down only describes ICMP reachability.
 
 The header shows current and worst consecutive misses as RUN. Probes counts completed measurements. Lost counts missed probes within each window. Min and Max use successful RTTs.
 
@@ -84,6 +84,20 @@ The counters next to the graph cover the session for that address.
 | Received / Lost | Replies strictly below the timeout / completed misses, including replies at or above the timeout. |
 | Late | Observed late replies, counted once within Lost. The underlying ping command or API may stop listening at the deadline, so some late replies are unobservable. |
 | Last seen | Time since the most recent successful reply. |
-| Outages | Runs of at least five consecutive misses. Shorter runs affect packet loss only. |
-| Down / Longest | Total and longest outage in seconds, including any ongoing outage. On the fifth miss, the outage starts retroactively at the first missed probe. It ends at the send time of the first successful probe after the outage. |
+| Outages | Confirmed transitions to DOWN. Fewer than five consecutive misses while UP do not start an outage. |
+| Down / Longest | Total and longest outage in seconds, including any ongoing outage. On the fifth miss, the outage starts retroactively at the first missed probe. It ends when the fifth consecutive successful reply arrives, including recovery time. |
 | Availability | Percentage of elapsed session time outside these outages. This estimates ICMP availability. |
+
+
+## Compare with ping and mtr
+
+For a local baseline, run these commands in separate terminals. Use the same address, a 1 second interval and a 1 second timeout. Stop Ping Util with **q** when the Session row reaches 10 completed probes. Pause first if you want to inspect that row. The exit summary shows the latest state, last RTT and session loss.
+
+```bash
+ping -n -c 10 -i 1 -W 1 127.0.0.1
+mtr -n -r -c 10 -i 1 -Z 1 127.0.0.1
+./ping-util.sh -i 1000 -t 1000 127.0.0.1
+pwsh -NoProfile -File ./ping-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1
+```
+
+Compare loss and minimum, average and maximum RTT against the destination row of mtr and the ping summary. Each program sends its own probes. PowerShell reports whole milliseconds, so a sub-millisecond reply may display as 0.00 ms. The jitter column measures successive RTT differences and is not equivalent to ping mdev or mtr StDev. Loopback tests do not simulate network congestion or outages.
