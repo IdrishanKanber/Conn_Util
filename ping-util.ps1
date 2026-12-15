@@ -4,10 +4,71 @@
 param(
     [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=100,
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
-    [Parameter(Mandatory,Position=0,ValueFromRemainingArguments)]
+    [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
+    [Alias('m')][ValidateRange(1,2147483647)][int]$MaxHosts=64,
+    [Alias('l')][switch]$ListOnly,
+    [Parameter(Position=0,ValueFromRemainingArguments)]
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
+
+function Get-AddressKey([string]$Text) {
+    $ip=$null
+    if ($Text -notmatch '^[a-fA-F0-9:.]+$' -or ![ipaddress]::TryParse($Text,[ref]$ip)) {
+        throw "Invalid IP: $Text"
+    }
+    if ($Text.Contains(':')) { return $ip.ToString() }
+    if ($ip.ToString() -cne $Text) { throw "Invalid IPv4: $Text" }
+    return $Text
+}
+function Get-IPv4Number([string]$Text) {
+    $key=Get-AddressKey $Text
+    if ($key.Contains(':')) { throw "Expected IPv4: $Text" }
+    [long]$number=0
+    foreach ($octet in $key.Split('.')) { $number=$number*256+[int]$octet }
+    return $number
+}
+function Select-Inventory {
+    $seen=[Collections.Generic.HashSet[string]]::new()
+    $exact=[Collections.Generic.HashSet[string]]::new()
+    $ranges=[Collections.Generic.List[object]]::new()
+    foreach ($selector in $Targets) {
+        if (!$Inventory -and $selector -match '[-/]') { throw 'CIDR and range filters require -Inventory hosts.txt' }
+        if ($selector.Contains('/')) {
+            $addr,$bits=$selector.Split('/',2)
+            if ($bits -notmatch '^(0|[1-9]|[12][0-9]|3[0-2])$') { throw "Invalid CIDR: $selector" }
+            $number=Get-IPv4Number $addr
+            $block=1L -shl (32-[int]$bits)
+            $low=$number-($number%$block)
+            $ranges.Add(@{Low=$low;High=$low+$block-1})
+        } elseif ($selector.Contains('-')) {
+            $left,$right=$selector.Split('-',2)
+            $low=Get-IPv4Number $left
+            if (!$right.Contains('.')) { $right=$left.Substring(0,$left.LastIndexOf('.')+1)+$right }
+            $high=Get-IPv4Number $right
+            if ($high -lt $low) { throw "Reversed range: $selector" }
+            $ranges.Add(@{Low=$low;High=$high})
+        } else { [void]$exact.Add((Get-AddressKey $selector)) }
+    }
+    $source=if ($Inventory) { Get-Content -LiteralPath $Inventory } else { $Targets }
+    foreach ($line in $source) {
+        $text=($line -split '#',2)[0].Trim()
+        if (!$text) { continue }
+        $key=Get-AddressKey $text
+        if (!$seen.Add($key)) { continue }
+        if (!$Targets.Count -or $exact.Contains($key)) { $text; continue }
+        if ($key.Contains(':')) { continue }
+        $number=Get-IPv4Number $key
+        foreach ($range in $ranges) {
+            if ($range.Low -le $number -and $number -le $range.High) { $text; break }
+        }
+    }
+}
+$chosen=@(Select-Inventory)
+if (!$chosen.Count) { throw 'No matching hosts. Supply IPs or -Inventory hosts.txt' }
+if ($ListOnly) { $chosen; return }
+if ($chosen.Count -gt $MaxHosts) { throw "Selected $($chosen.Count) hosts, exceeding -MaxHosts $MaxHosts. Narrow the inventory selection." }
+$Targets=$chosen
 
 class PingWindow {
     [long]$Span
@@ -104,23 +165,32 @@ function Show-Graph($s,$room,$height,$step,$cols) {
     }
 }
 function Get-Compact([long]$now) {
+    $tally=@{UP=0; DOWN=0; WAIT=0; ISSUE=0}
+    $visible=@(foreach ($s in $states) {
+        $s.State=if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Run -ge 5) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
+        $group=if ($s.State -in 'LOSS','ERROR') {'ISSUE'} else {$s.State}
+        $tally[$group]++
+        if (!$filterId -or $filters[$filterId] -eq $group) { $s }
+    })
     $across=[Math]::Clamp([int][Math]::Floor(($width+1)/($nameWidth+27)),1,$states.Count)
-    $depth=[Math]::Max(1,$rows-4)
+    $depth=[Math]::Max(1,$rows-5)
     $size=$across*$depth
-    $pages=[int][Math]::Ceiling($states.Count/$size)
+    $pages=[Math]::Max(1,[int][Math]::Ceiling($visible.Count/$size))
     $script:page=($page+$pages)%$pages
     $start=$page*$size
-    $title="COMPACT   $($states.Count) hosts   session loss"
+    $title="COMPACT  $($states.Count) hosts   [f] $($filters[$filterId])"
     if ($pages -gt 1) { $title+="   $($page+1)/$pages [b/n]" }
     $title
+    "UP $($tally.UP)  DOWN $($tally.DOWN)  WAIT $($tally.WAIT)  ISSUE $($tally.ISSUE)"
+    if (!$visible.Count) { 'No hosts match this filter'; return }
     $head='{0} {1,-5} {2,8} {3,8}' -f 'HOST'.PadRight($nameWidth),'STATE','LAST ms','LOSS'
     (@($head)*$across) -join '  '
-    for ($r=0; $r -lt $depth -and $start+$r*$across -lt $states.Count; $r++) {
+    for ($r=0; $r -lt $depth -and $start+$r*$across -lt $visible.Count; $r++) {
         $entries=for ($c=0; $c -lt $across; $c++) {
             $index=$start+$r*$across+$c
-            if ($index -ge $states.Count) { break }
-            $s=$states[$index]
-            $state=if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Run -ge 5) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
+            if ($index -ge $visible.Count) { break }
+            $s=$visible[$index]
+            $state=$s.State
             $lat=if ($state -eq 'UP') {'{0,8:F2}' -f $s.Last} else {'       -'}
             $status=$state.PadRight(5)
             if ($colors) {
@@ -217,6 +287,8 @@ function Get-Dashboard([long]$now) {
 
 $labels='10s','1m','5m','15m','1h','Session'
 $nameWidth=15
+$filters='ALL','UP','DOWN','WAIT','ISSUE'
+$filterId=0
 $preferred='G'
 $mode='G'
 $locked=$false
@@ -252,6 +324,9 @@ try {
             }
             if (!$paused -and !$locked -and $key -in 'G','S','C') {
                 $preferred=$key.ToString(); $page=0; $refreshAt=0
+            }
+            if (!$paused -and $mode -eq 'C' -and $key -eq 'F') {
+                $filterId=($filterId+1)%$filters.Count; $page=0; $refreshAt=0
             }
             if (!$paused -and $mode -ne 'G' -and $key -in 'N','B') {
                 if ($key -eq 'N') { $page++ } else { $page-- }

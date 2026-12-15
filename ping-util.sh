@@ -3,25 +3,123 @@
 set -u
 export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
-usage() { echo "Usage: $0 [-i interval_ms] [-t timeout_ms] IP [IP ...]   (defaults 100, 1000)"; }
-interval=100 timeout=1000
-while getopts ':i:t:h' opt; do
+usage() {
+    echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [IP | IPv4-CIDR | IPv4-range ...]"
+    echo "With -f, select listed addresses only. -l previews the selection without pinging."
+}
+fail() { echo "$*" >&2; exit 2; }
+interval=100 timeout=1000 limit=64 file='' preview=0
+while getopts ':i:t:m:f:lh' opt; do
     case $opt in
         i) interval=$OPTARG ;;
         t) timeout=$OPTARG ;;
+        m) limit=$OPTARG ;;
+        f) file=$OPTARG; [[ $file ]] || fail 'Missing inventory path' ;;
+        l) preview=1 ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
 shift $((OPTIND-1))
-if (( !$# )) || ! [[ $interval =~ ^[1-9][0-9]*$ && $timeout =~ ^[1-9][0-9]*$ ]]; then
-    usage >&2; exit 2
-fi
-for ip; do
-    if ! [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || ( $ip == *:* && $ip =~ ^[a-fA-F0-9:.]+$ ) ]]; then
-        echo "Expected an IP address: $ip" >&2; exit 2
-    fi
+for number in "$interval" "$timeout" "$limit"; do
+    [[ $number =~ ^[1-9][0-9]{0,9}$ ]] && (( number <= 2147483647 )) || fail "Invalid positive integer: $number"
 done
+if [[ ! $file && $# == 0 ]]; then usage >&2; exit 2; fi
+
+# Compare numeric IPv4 bounds against inventory entries. Never expand a selector.
+ipv4() {
+    local octet
+    local -a parts
+    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -ra parts <<< "$1"
+    value=0
+    for octet in "${parts[@]}"; do
+        [[ $octet != 0?* ]] && (( octet <= 255 )) || return 1
+        value=$((value * 256 + octet))
+    done
+}
+address_key() {
+    if ipv4 "$1"; then key=$value; return; fi
+    [[ $1 == *:* && $1 =~ ^[A-Fa-f0-9:.]+$ ]] || fail "Invalid IP: $1"
+    local addr=${1,,}
+    if [[ $addr == *.* ]]; then
+        ipv4 "${addr##*:}" || fail "Invalid IP: $1"
+        printf -v addr '%s:%x:%x' "${addr%:*}" "$((value>>16))" "$((value&65535))"
+    fi
+    key=$(awk -v ip="$addr" '
+        function groups(s, a,   i,n) {
+            if (!length(s)) return 0
+            n=split(s,a,":")
+            for(i=1;i<=n;i++) if(a[i]!~/^[0-9a-f]+$/ || length(a[i])>4) exit 1
+            return n
+        }
+        BEGIN {
+            sides=split(ip,p,"::")
+            l=groups(p[1],left); r=groups(p[2],right)
+            if(sides>2 || (sides==1 ? l!=8 : l+r>=8)) exit 1
+            for(i=1;i<=8;i++) {
+                s=i<=l?left[i]:(i<=8-r?"0":right[i-8+r])
+                printf ":%s",substr("0000" s,length(s)+1)
+            }
+        }') || fail "Invalid IP: $1"
+}
+
+declare -A exact=() seen=()
+declare -a lower=() upper=() selected=()
+if [[ $file ]]; then
+    [[ -f $file && -r $file ]] || fail "Cannot read inventory: $file"
+    for selector; do
+        case $selector in
+            */*)
+                bits=${selector#*/}
+                [[ $bits =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] && ipv4 "${selector%/*}" || fail "Invalid CIDR: $selector"
+                block=$((1 << (32-bits)))
+                low=$((value / block * block))
+                lower+=("$low"); upper+=("$((low+block-1))") ;;
+            *-*)
+                left=${selector%%-*}; right=${selector#*-}
+                ipv4 "$left" || fail "Invalid range: $selector"
+                low=$value
+                [[ $right == *.* ]] || right=${left%.*}.$right
+                ipv4 "$right" && (( value >= low )) || fail "Invalid range: $selector"
+                lower+=("$low"); upper+=("$value") ;;
+            *) address_key "$selector"; exact[$key]=1 ;;
+        esac
+    done
+fi
+filters=$#
+consider() {
+    local ip=$1 j matched=0
+    address_key "$ip"
+    [[ ${seen[$key]+yes} ]] && return
+    seen[$key]=1
+    if [[ $file && $filters != 0 && ! ${exact[$key]+yes} ]]; then
+        if [[ $key != :* ]]; then
+            for j in "${!lower[@]}"; do
+                if (( key>=lower[j] && key<=upper[j] )); then matched=1; break; fi
+            done
+        fi
+        (( matched )) || return
+    fi
+    selected+=("$ip")
+}
+if [[ $file ]]; then
+    while IFS= read -r line || [[ $line ]]; do
+        read -r ip extra <<< "${line%%#*}"
+        ip=${ip%$'\r'}; extra=${extra%$'\r'}
+        [[ ! $extra ]] || fail "Expected one IP per line: $line"
+        [[ ! $ip ]] || consider "$ip"
+    done < "$file"
+else
+    for ip; do
+        [[ $ip != *[/-]* ]] || fail 'CIDR and range filters require -f hosts.txt'
+        consider "$ip"
+    done
+fi
+(( ${#selected[@]} )) || fail 'No matching hosts'
+set -- "${selected[@]}"
+if (( preview )); then printf '%s\n' "$@"; exit 0; fi
+(( $# <= limit )) || fail "Selected $# hosts, exceeding -m $limit. Narrow the inventory selection."
 command -v ping >/dev/null || { echo 'Install Linux iputils ping.' >&2; exit 1; }
 printf -v seconds '%d.%03d' "$((interval/1000))" "$((interval%1000))"
 opts=()
@@ -45,6 +143,7 @@ cleanup() {
 exec 3> >(awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
+    split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
     rows=24; preferred="g"; historyLimit=512
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
@@ -126,28 +225,39 @@ function layout(    across,down) {
     bands=int((hosts+grids-1)/grids)
     tile=int((width+1)/grids)-2
 }
-function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head) {
+function compactView(    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group) {
+    num=0
+    for(h=1;h<=hosts;h++) {
+        state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+        status[h]=state
+        group=state~/^(ERROR|WARN|LOSS)$/?"ISSUE":state
+        tally[group]++
+        if(filterId==1 || filters[filterId]==group) visible[++num]=h
+    }
     across=int((width+1)/(namewidth+27))
     if(across<1) across=1
     if(across>hosts) across=hosts
-    depth=rows-4
+    depth=rows-5
     if(depth<1) depth=1
     size=depth*across
-    pages=int((hosts+size-1)/size)
+    pages=num?int((num+size-1)/size):1
     page=(page+pages)%pages
     start=page*size
-    frame=sprintf("COMPACT   %d hosts   session loss",hosts)
+    frame=sprintf("COMPACT  %d hosts   [f] %s",hosts,filters[filterId])
     if(pages>1) frame=frame sprintf("   %d/%d [b/n]",page+1,pages)
     frame=frame "\n"
+    frame=frame sprintf("UP %d  DOWN %d  WAIT %d  ISSUE %d\n",tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"])
+    if(!num) { frame=frame "No hosts match this filter\n"; return }
     head=sprintf("%-*s %-5s %8s %8s",namewidth,"HOST","STATE","LAST ms","LOSS")
     for(c=0;c<across;c++) frame=frame (c?"  ":"") head
     frame=frame "\n"
-    for(r=0;r<depth && start+r*across<hosts;r++) {
+    for(r=0;r<depth && start+r*across<num;r++) {
         for(c=0;c<across;c++) {
             h=start+r*across+c+1
-            if(h>hosts) break
+            if(h>num) break
+            h=visible[h]
             v=last[h]
-            state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":run[h]>=5?"DOWN":run[h]?"LOSS":"UP"
+            state=status[h]
             color=state=="UP"?green:state=="WAIT"?cyan:(state=="WARN"||state=="LOSS")?yellow:red
             lat=state=="UP"?sprintf("%.2f",v):"-"
             entry=sprintf("%-*s %s%-5s%s %s%8s%s %s",namewidth,ip[h],color,state,reset,shade(v),lat,reset,percent(h,6))
@@ -310,6 +420,7 @@ function flushhost(h,now,    k) {
     }
 }
 $1~/^[gsc]$/ { if(!paused && !locked) { preferred=$1; page=0 }; next }
+$1=="f" { if(!paused && mode=="c") { filterId=filterId%5+1; page=0 }; next }
 $1~/^[nb]$/ { if(!paused && mode!="g") page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
@@ -361,7 +472,7 @@ while :; do
     if IFS= read -rsn1 -t 0.5 key; then
         case ${key,,} in
             q) printf 'q\n' >&3; saved=1; break ;;
-            g|s|c|p|n|b) printf '%s\n' "${key,,}" >&3 ;;
+            g|s|c|p|n|b|f) printf '%s\n' "${key,,}" >&3 ;;
         esac
     elif (( $? == 1 )); then
         sleep 0.5
