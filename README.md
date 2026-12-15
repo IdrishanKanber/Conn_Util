@@ -4,7 +4,7 @@ Monitor known IP addresses in a terminal with Bash 5 and Linux iputils, or Power
 
 ## Select hosts
 
-Pass individual IP addresses directly. IPv4 CIDR and range filters apply only to addresses from an inventory or saved results file. Without either file, the utility rejects range selectors before starting any probes.
+Pass individual IP addresses, IPv4 CIDRs, or IPv4 ranges directly to monitor all matching addresses (up to a safety expansion limit of 65,536 hosts). When combined with an inventory or saved results file, CIDR and range selectors filter only the addresses present in the file.
 
 ### Saved results
 
@@ -54,7 +54,7 @@ Omit the preview switch to monitor. With an inventory, all selectors match only 
 ./ping-util.ps1 -IntervalMs 100 -TimeoutMs 1000 -Inventory hosts.txt 192.168.1.0/24
 ```
 
-Put options before addresses. The defaults are 100 ms between probes per host and 1,000 ms for a reply. Probes can overlap. The simultaneous host limit defaults to 64. Use `-m` in Bash or `-MaxHosts` in PowerShell to set it. Oversized selections fail before monitoring starts. Preview is exempt.
+Put options before addresses. The defaults are 100 ms between probes per host and 1,000 ms for a reply. Probes can overlap. Monitoring has no host limit by default (`0`); use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
 
 ## Controls
 

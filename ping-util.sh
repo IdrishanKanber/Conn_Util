@@ -5,10 +5,10 @@ export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
 usage() {
     echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [-r results.txt] [IP | IPv4-CIDR | IPv4-range ...]"
-    echo "CIDR and range filters require -f hosts.txt or -r results.txt. -l previews the selection without pinging."
+    echo "-m limits the number of monitored hosts (default: unlimited). -l previews the selection without pinging."
 }
 fail() { echo "$*" >&2; exit 2; }
-interval=100 timeout=1000 limit=64 file='' report='' preview=0
+interval=100 timeout=1000 limit=0 file='' report='' preview=0 max_expand=65536
 while getopts ':i:t:m:f:r:lh' opt; do
     case $opt in
         i) interval=$OPTARG ;;
@@ -22,12 +22,13 @@ while getopts ':i:t:m:f:r:lh' opt; do
     esac
 done
 shift $((OPTIND-1))
-for number in "$interval" "$timeout" "$limit"; do
+for number in "$interval" "$timeout"; do
     [[ $number =~ ^[1-9][0-9]{0,9}$ ]] && (( number <= 2147483647 )) || fail "Invalid positive integer: $number"
 done
+[[ $limit =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( limit <= 2147483647 )) || fail "Invalid non-negative integer: $limit"
 if [[ ! $file && ! $report && $# == 0 ]]; then usage >&2; exit 2; fi
 
-# Compare numeric IPv4 bounds against inventory entries. Never expand a selector.
+# Compare numeric IPv4 bounds against inventory entries, or expand ranges directly when no file is given.
 ipv4() {
     local octet
     local -a parts
@@ -120,13 +121,41 @@ if [[ $file ]]; then
         [[ ! $ip ]] || consider "$ip"
     done < "$file"
 elif [[ ! $report ]]; then
-    (( ${#lower[@]} == 0 )) || fail 'CIDR and range filters require -f hosts.txt or -r results.txt'
-    for ip; do consider "$ip"; done
+    expanded=0
+    for selector; do
+        case $selector in
+            */*)
+                bits=${selector#*/}
+                [[ $bits =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] && ipv4 "${selector%/*}" || fail "Invalid CIDR: $selector"
+                block=$((1 << (32-bits)))
+                low=$((value / block * block))
+                high=$((low + block - 1)) ;;
+            *-*)
+                left=${selector%%-*}; right=${selector#*-}
+                ipv4 "$left" || fail "Invalid range: $selector"
+                low=$value
+                [[ $right == *.* ]] || right=${left%.*}.$right
+                ipv4 "$right" && (( value >= low )) || fail "Invalid range: $selector"
+                high=$value ;;
+            *)
+                consider "$selector"
+                continue ;;
+        esac
+        count=$((high - low + 1))
+        (( expanded + count <= max_expand )) || fail "Expanded range exceeds safety limit of $max_expand hosts"
+        expanded=$((expanded + count))
+        for ((n=low; n<=high; n++)); do
+            [[ ${seen[$n]+yes} ]] && continue
+            seen[$n]=1
+            printf -v ip '%d.%d.%d.%d' "$(((n>>24)&255))" "$(((n>>16)&255))" "$(((n>>8)&255))" "$((n&255))"
+            selected+=("$ip")
+        done
+    done
 fi
 (( ${#selected[@]} )) || fail 'No matching hosts'
 set -- "${selected[@]}"
 if (( preview )); then printf '%s\n' "$@"; exit 0; fi
-(( $# <= limit )) || fail "Selected $# hosts, exceeding -m $limit. Narrow the inventory selection."
+(( limit == 0 || $# <= limit )) || fail "Selected $# hosts, exceeding -m $limit. Narrow the selection."
 command -v ping >/dev/null || { echo 'Install Linux iputils ping.' >&2; exit 1; }
 printf -v seconds '%d.%03d' "$((interval/1000))" "$((interval%1000))"
 opts=()

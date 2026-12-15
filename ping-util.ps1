@@ -6,7 +6,7 @@ param(
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
     [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
     [Alias('r')][ValidateNotNullOrEmpty()][string]$Results,
-    [Alias('m')][ValidateRange(1,2147483647)][int]$MaxHosts=64,
+    [Alias('m')][ValidateRange(0,2147483647)][int]$MaxHosts=0,
     [Alias('l')][switch]$ListOnly,
     [Parameter(Position=0,ValueFromRemainingArguments)]
     [string[]]$Targets
@@ -33,6 +33,38 @@ function Select-Inventory {
     $seen=[Collections.Generic.HashSet[string]]::new()
     $exact=[Collections.Generic.HashSet[string]]::new()
     $ranges=[Collections.Generic.List[object]]::new()
+    if (!$Inventory -and !$Results) {
+        $maxExpand=65536
+        [long]$expanded=0
+        foreach ($selector in $Targets) {
+            if ($selector.Contains('/')) {
+                $addr,$bits=$selector.Split('/',2)
+                if ($bits -notmatch '^(0|[1-9]|[12][0-9]|3[0-2])$') { throw "Invalid CIDR: $selector" }
+                $number=Get-IPv4Number $addr
+                $block=1L -shl (32-[int]$bits)
+                $low=$number-($number%$block)
+                $high=$low+$block-1
+            } elseif ($selector.Contains('-')) {
+                $left,$right=$selector.Split('-',2)
+                $low=Get-IPv4Number $left
+                if (!$right.Contains('.')) { $right=$left.Substring(0,$left.LastIndexOf('.')+1)+$right }
+                $high=Get-IPv4Number $right
+                if ($high -lt $low) { throw "Reversed range: $selector" }
+            } else {
+                $key=Get-AddressKey $selector
+                if ($seen.Add($key)) { $selector }
+                continue
+            }
+            $count=$high-$low+1
+            $expanded+=$count
+            if ($expanded -gt $maxExpand) { throw "Expanded range exceeds safety limit of $maxExpand hosts" }
+            for ([long]$n=$low; $n -le $high; $n++) {
+                $ipText="$(($n -shr 24) -band 255).$(($n -shr 16) -band 255).$(($n -shr 8) -band 255).$($n -band 255)"
+                if ($seen.Add($ipText)) { $ipText }
+            }
+        }
+        return
+    }
     foreach ($selector in $Targets) {
         if ($selector.Contains('/')) {
             $addr,$bits=$selector.Split('/',2)
@@ -50,7 +82,7 @@ function Select-Inventory {
             $ranges.Add(@{Low=$low;High=$high})
         } else { [void]$exact.Add((Get-AddressKey $selector)) }
     }
-    $source=if ($Inventory -or $Results) {
+    $source=@(
         if ($Results) {
             foreach ($entry in (Get-Content -LiteralPath $Results)) {
                 if ($entry -cmatch '^\s*\[[^\]]+\]\s*(?:Aktif|DOWN|UP|Pasif):\s*(\S+)\s*$') {
@@ -60,10 +92,7 @@ function Select-Inventory {
             }
         }
         if ($Inventory) { Get-Content -LiteralPath $Inventory }
-    } else {
-        if ($ranges.Count) { throw 'CIDR and range filters require -Inventory hosts.txt or -Results results.txt' }
-        $Targets
-    }
+    )
     foreach ($line in $source) {
         $text=($line -split '#',2)[0].Trim()
         if (!$text) { continue }
@@ -80,7 +109,7 @@ function Select-Inventory {
 $chosen=@(Select-Inventory)
 if (!$chosen.Count) { throw 'No matching hosts. Check the input file and filters or supply explicit addresses.' }
 if ($ListOnly) { $chosen; return }
-if ($chosen.Count -gt $MaxHosts) { throw "Selected $($chosen.Count) hosts, exceeding -MaxHosts $MaxHosts. Narrow the inventory selection." }
+if ($MaxHosts -gt 0 -and $chosen.Count -gt $MaxHosts) { throw "Selected $($chosen.Count) hosts, exceeding -MaxHosts $MaxHosts. Narrow the selection." }
 $Targets=$chosen
 
 class PingWindow {
