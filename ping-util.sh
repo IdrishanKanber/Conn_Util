@@ -540,12 +540,16 @@ function ingest(h,seq,estimate,rtt,    n,k,j) {
         }
         return
     }
-    # Reserve space for reordering. A missing line does not prove a send.
-    for(j=high[h]+1;j<n;j++) gap[h,j]=estimate+timeout
+    # Infer only gaps bounded by observed sequences. Use the next send as
+    # the anchor and let each missing probe follow the normal timeout path.
+    for(j=high[h]+1;j<n;j++) {
+        sent[h,j]=estimate-(n-j)*interval
+        gap[h,j]=1
+    }
     if(n>high[h]) high[h]=n
     k=h SUBSEP n
+    if(k in gap || !(k in sent) || (rtt>=0 && !(k in reply))) sent[k]=estimate
     delete gap[k]
-    if(!(k in sent) || (rtt>=0 && !(k in reply))) sent[k]=estimate
     if(rtt>=0 && rtt/1000>=timeout) delayed[k]=1
     if(rtt>=0 && rtt/1000<timeout && !(k in reply)) reply[k]=rtt
 }
@@ -562,19 +566,12 @@ function flushhost(h,now,    k,u) {
             first[h]++
             continue
         }
-        if(k in gap) {
-            if(now<gap[k]) break
-            diagnostic[h]="missing ping output"
-            delete gap[k]
-            first[h]++
-            continue
-        }
-        if(!(k in reply) && now<sent[k]+timeout) break
+        if(!(k in reply) && now+0.0000005<sent[k]+timeout) break
         if(!(k in reply)) {
             if(k in delayed) late[h]++
             else missedSeq[h,first[h]%65536]=first[h]
         }
-        delete delayed[k]; delete uncertain[u]; delete completed[k]
+        delete gap[k]; delete delayed[k]; delete uncertain[u]; delete completed[k]
         record(h,(k in reply)?reply[k]:-1,sent[k])
         delete reply[k]; delete sent[k]; first[h]++
     }

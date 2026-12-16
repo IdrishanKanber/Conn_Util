@@ -90,7 +90,9 @@ Put options before addresses. The default timeout is 1,000 ms. Probes can overla
 
 ## Dashboard
 
-In Bash, `WARN` indicates missing, unrecognized or stalled ping output. `ERROR` indicates a local failure or a stopped worker. Silence alone cannot confirm packet loss. If the native ping command omits timeout reports, an unreachable host may show `WARN` and the loss percentage may understate the problem.
+When Bash sees a gap between two sequence numbers, it estimates each missing probe’s send time from the next probe and the configured interval. A missing probe counts as lost once its timeout expires. A reply that arrives before the deadline fills the gap. These inferred losses count toward the five consecutive misses required for DOWN. Missing output from the ping process can therefore inflate the reported loss.
+
+`WARN` indicates unrecognized or stalled ping output. Silence without a later sequence number or a pending probe cannot establish how many packets were sent. `ERROR` indicates a local failure or a stopped worker.
 
 Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. A missed probe takes priority and fills the column in red. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
 
