@@ -9,8 +9,7 @@ usage() {
 }
 fail() { echo "$*" >&2; exit 2; }
 platform=$(uname -s)
-interval=100 timeout=1000 limit=0 file='' report='' preview=0 max_expand=65536
-if [[ $platform == FreeBSD ]]; then interval=1000; fi
+interval=1000 timeout=1000 limit=0 file='' report='' preview=0 max_expand=65536
 while getopts ':i:t:m:f:r:lh' opt; do
     case $opt in
         i) interval=$OPTARG ;;
@@ -239,14 +238,17 @@ cleanup() {
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
-    rows=24; preferred="g"; rangeId=2; split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",glyph," ")
+    rows=24; preferred="g"; rangeId=1; split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",glyph," ")
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
-    split("10 60 300 900 3600",span)
-    split("10s 1m 5m 15m 1h Session",labels)
+    ranges=split("60 300 900 3600",span)
+    session=split("1m 5m 15m 1h Session",labels)
     namewidth=15
     for(i=1;i<=hosts;i++) if(length(ip[i])>namewidth) namewidth=length(ip[i])
     if(tty && !plain) {
+        split("46 82 118 226 220 214 208 202 196",palette," ")
+        for(i=1;i<=9;i++) gradient[i]=sprintf("\033[38;5;%dm",palette[i])
+        bold="\033[1m"
         green="\033[92m"; yellow="\033[93m"; orange="\033[38;5;208m"
         red="\033[91m"; cyan="\033[96m"; reset="\033[0m"
     }
@@ -260,9 +262,9 @@ function record(h,v,t,    n,j,d,duration) {
         d=v-prior[h]
         if(d<0) d=-d
         # Store each change on its earlier sample so both ends must be in range.
-        if(prev[h]>removed[h,5]) change[h,prev[h]]=d
+        if(prev[h]>removed[h,ranges]) change[h,prev[h]]=d
     }
-    for(j=1;j<=6;j++) {
+    for(j=1;j<=session;j++) {
         total[h,j]++
         lost[h,j]+=(v<0)
         if(v>=0) {
@@ -301,7 +303,7 @@ function record(h,v,t,    n,j,d,duration) {
 }
 # Each window advances its own cursor. Only session counters survive an hour.
 function expire(h,now,    j,n,v,pos,tail) {
-    for(j=1;j<=5;j++) {
+    for(j=1;j<=ranges;j++) {
         n=removed[h,j]+1
         while(n<=count[h] && stamp[h,n]<=now-span[j]+0.0000005) {
             if(rtt[h,n]<0) lost[h,j]--
@@ -320,7 +322,7 @@ function expire(h,now,    j,n,v,pos,tail) {
                 variation[h,j]-=change[h,n]
             }
             total[h,j]--
-            if(j==5) { delete stamp[h,n]; delete rtt[h,n]; delete change[h,n] }
+            if(j==ranges) { delete stamp[h,n]; delete rtt[h,n]; delete change[h,n] }
             removed[h,j]=n++
         }
     }
@@ -358,7 +360,7 @@ function rankRTT(h,j,rank,    i,n,v,pivot,below,equal,keep,values,weights) {
     }
 }
 function cell(h,j,m,    n,v) {
-    if(j<6 && elapsed<span[j]) return "     ..."
+    if(j<session && elapsed<span[j]) return "     ..."
     if(m==1) return percent(h,j)
     n=total[h,j]-lost[h,j]
     if(n<1 || (m==3 && n<2)) return "       -"
@@ -404,7 +406,7 @@ function compactView(final,    across,depth,size,start,r,c,h,state,v,color,lat,e
             state=status[h]
             color=state=="UP"?green:state=="WAIT"?cyan:(state=="WARN"||state=="LOSS")?yellow:red
             lat=state=="UP"?sprintf("%.2f",v):"-"
-            entry=sprintf("%-*s %s%-5s%s %s%8s%s %s",namewidth,ip[h],color,state,reset,shade(v),lat,reset,percent(h,6))
+            entry=sprintf("%-*s %s%-5s%s %s%8s%s %s",namewidth,ip[h],color,state,reset,shade(v),lat,reset,percent(h,session))
             if(extra) entry=entry sprintf(" %6s %8s",count[h]?run[h]:"-",state=="UP"||state=="WAIT"?"-":age(h))
             frame=frame (c?"  ":"") entry
         }
@@ -416,13 +418,32 @@ function age(h,    a) {
     a=clockNow-lastSeen[h]
     return sprintf("%.2fs",a>0?a:0)
 }
-function statsRow(h,j,    line) {
-    if(j<6 && elapsed<span[j]) return sprintf("%-7s%9s%7s%8s%8s%8s%8s%8s%8s%8s",labels[j],"...","...","...","...","...","...","...","...","...")
-    line=sprintf("%-7s%9d%7d",labels[j],total[h,j],lost[h,j]) cell(h,j,1)
-    return line cell(h,j,6) cell(h,j,2) cell(h,j,7) cell(h,j,3) cell(h,j,4) cell(h,j,5)
+function statsRow(h,j,sep,    line,m) {
+    if(!j) return bold "Window " sep "   Probes" sep "   Lost" sep "    Loss" sep "     Min" sep "     Avg" sep "     Max" sep "  Jitter" sep "     P95" sep "     P99" reset
+    line=sprintf("%-7s",labels[j]) sep
+    if(j<session && elapsed<span[j]) {
+        line=line "      ..." sep "    ..."
+        for(m=1;m<=7;m++) line=line sep "     ..."
+        return line
+    }
+    line=line sprintf("%9d",total[h,j]) sep sprintf("%7d",lost[h,j]) sep cell(h,j,1)
+    return line sep cell(h,j,6) sep cell(h,j,2) sep cell(h,j,7) sep cell(h,j,3) sep cell(h,j,4) sep cell(h,j,5)
+}
+# Use absolute milliseconds for color even when the y axis rescales.
+function barTint(ms) {
+    return gradient[ms>=150?9:ms>=115?8:ms>=80?7:ms>=60?6:ms>=45?5:ms>=30?4:ms>=20?3:ms>=10?2:1]
+}
+function counter(label,value,w,tone) {
+    return (tone? tone label reset:label) bold sprintf("%*s",w-length(label),value) reset
 }
 # Chart columns represent equal periods. Any loss takes precedence over the highest RTT.
-function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,top,i,x,v,bins,scale,r,line,u,k,seen,offset,bar,info) {
+function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,state,color,side,sw,left,cols,top,i,x,v,bins,scale,r,line,u,seen,bar,info,step,slots,ticks,axis,fill,pitch,inset,anchor,offset,blank,shadeCode) {
+    margin=(room>=21)
+    height=room-7-margin
+    sw=int(w/5)
+    if(sw<24) sw=24
+    left=w-sw-3
+    sep=sprintf("%*s",int(((left>=79?left:w)-79)/9),"")
     live=offline[h]?clockNow-outageStart[h]:0
     down=downtime[h]+live
     avail=elapsed>0 && count[h] && !error[h]?sprintf("%.2f%%",100*(1-(down>elapsed?elapsed:down)/elapsed)):"-"
@@ -430,16 +451,30 @@ function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,t
     seen=age(h)
     state=error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":offline[h]?"DOWN":run[h]?"LOSS":"UP"
     color=state=="UP"?green:state=="WAIT"?cyan:state=="LOSS"?yellow:red
-    card[1]=cyan ip[h] reset "  " color state reset "   LAST " (state=="UP"?sprintf("%.2fms",last[h]):"-") "   LOSS" percent(h,6) "   RUN " (run[h]+0) "/" (worst[h]+0)
-    side[1]=sprintf("Sent ~%d  Late %d",sends,late[h])
-    side[2]=sprintf("Received %d",count[h]-lost[h,6])
-    side[3]=sprintf("Lost %d",lost[h,6])
-    side[4]="Availability " avail
-    side[5]=sprintf("Outages %d",outages[h])
-    side[6]=sprintf("Down %.2fs",down)
-    side[7]=sprintf("Longest %.2fs",live>longest[h]?live:longest[h])
-    side[8]=offline[h]?"":"Last seen " seen
-    left=w-26
+    card[1]=bold cyan ip[h] reset "  " color state reset "   LAST " (state=="UP"?sprintf("%.2fms",last[h]):"-") "   LOSS" percent(h,session) "   RUN " (run[h]+0) "/" (worst[h]+0)
+    pos=0
+    if(height>=11) side[++pos]=bold cyan "PACKETS" reset
+    side[++pos]=counter("Sent",sprintf("~%d",sends),sw)
+    side[++pos]=counter("Received",sprintf("%d",count[h]-lost[h,session]),sw)
+    side[++pos]=counter("Lost",sprintf("%d",lost[h,session]),sw)
+    side[++pos]=counter("Late",sprintf("%d",late[h]),sw)
+    # Keep related counters together. Give the color key its own group on tall panels.
+    if(height>=20) pos=int((height-11)/2)+2
+    else if(height>=12) pos=int((height-11)/2)+5
+    if(height>=11) side[++pos]=bold cyan "REACHABILITY" reset
+    side[++pos]=counter("Availability",avail,sw)
+    side[++pos]=counter("Outages",sprintf("%d",outages[h]),sw)
+    side[++pos]=counter("Down",sprintf("%.2fs",down),sw)
+    side[++pos]=counter("Longest",sprintf("%.2fs",live>longest[h]?live:longest[h]),sw)
+    side[++pos]=counter("Last seen",seen,sw)
+    if(height>=20) {
+        side[height-5]=bold cyan "RTT (ms)" reset
+        side[height-4]=counter("Green","<30",sw,gradient[1])
+        side[height-3]=counter("Yellow","30-79",sw,gradient[4])
+        side[height-2]=counter("Orange","80-149",sw,gradient[7])
+        side[height-1]=counter("Red",">=150",sw,gradient[9])
+        side[height]=counter("Loss","full height",sw,gradient[9])
+    }
     cols=left-10
     if(error[h] || diagnostic[h]) info[2]=substr(error[h] diagnostic[h],1,left)
     else if(offline[h]) {
@@ -448,34 +483,58 @@ function panel(h,w,height,    live,down,avail,sends,state,color,side,left,cols,t
         info[4]="Consecutive loss   " run[h]
         info[5]="Last seen   " seen
     } else {
+        # Use whole cells per interval. Leave the remainder outside the axis.
+        axis=labels[rangeId]
+        step=span[rangeId]/cols
+        if(step<interval) step=interval
+        slots=int(span[rangeId]/step+0.999999)
+        if(slots>cols) slots=cols
+        pitch=int(cols/slots)
+        inset=sprintf("%*s",int((cols-slots*pitch)/2),"")
+        cols=slots*pitch
+        blank=sprintf("%*s",pitch,"")
         top=-1
+        # At probe resolution, align to the latest send to avoid a phantom
+        # empty slot when a reply falls just across a clock boundary.
+        anchor=stamp[h,count[h]]
+        offset=int((clockNow-anchor)/step)
         for(i=removed[h,rangeId]+1;i<=count[h];i++) {
-            x=int((clockNow-stamp[h,i])*cols/span[rangeId])
+            x=step==interval ? offset+int((anchor-stamp[h,i])/step+0.5) : int((clockNow-stamp[h,i])/step)
             if(x<0) x=0
-            if(x>=cols) x=cols-1
+            if(x>=slots) x=slots-1
             v=rtt[h,i]
             if(v>top) top=v
             if(!(x in bins) || v<0 || (bins[x]>=0 && v>bins[x])) bins[x]=v
         }
         scale=top>0?top*1.1:1
         info[1]="RTT " labels[rangeId] "   Peak " (top>=0?sprintf("%.2f ms",top):"-")
+        ticks=int((height-2+9)/10)
         for(r=height-2;r>=1;r--) {
-            line=sprintf("%7.2f |",scale*r/(height-2))
-            for(x=cols-1;x>=0;x--) {
-                if(!(x in bins)) { line=line " "; continue }
+            tint=barTint(scale*(r-1)/(height-2))
+            line=inset ((r==height-2 || r%ticks==0)?sprintf("%7.2f |",scale*r/(height-2)):"        |")
+            for(x=slots-1;x>=0;x--) {
+                if(!(x in bins)) { line=line blank; continue }
                 v=bins[x]
                 u=v<0?8:int(v/scale*(height-2)*8+0.5)-(r-1)*8
                 if(r==1 && u<1) u=1
-                bar=v<0?"█":glyph[u>8?8:u]
-                line=line (u>0?shade(v) bar reset:" ")
+                fill=blank
+                if(u>0) {
+                    bar=v<0?"█":glyph[u>8?8:u]
+                    shadeCode=v<0?gradient[9]:u<=8?barTint(v):tint
+                    gsub(/ /,bar,fill)
+                    fill=shadeCode fill reset
+                }
+                line=line fill
             }
             info[height-r]=line
         }
-        info[height]=sprintf("         -%-*snow",cols-4,labels[rangeId])
+        info[height]=inset sprintf("         -%-*snow",cols-4,axis)
     }
-    for(i=1;i<=height;i++) card[i+1]=pad(info[i],left) "  " side[i]
-    card[height+2]="Window    Probes   Lost    Loss     Min     Avg     Max  Jitter     P95     P99"
-    for(i=1;i<=6;i++) card[height+2+i]=statsRow(h,i)
+    pos=1
+    for(i=1;i<=height;i++) card[++pos]=pad(info[i],left) "   " side[i]
+    if(margin) card[++pos]=""
+    card[++pos]=statsRow(h,0,sep)
+    for(i=1;i<=session;i++) card[++pos]=statsRow(h,i,sep)
 }
 # mawk counts UTF-8 bytes. Normalize blocks before measuring terminal cells.
 function pad(line,w,    plainText) {
@@ -485,7 +544,7 @@ function pad(line,w,    plainText) {
     if(length(plainText)>w) return substr(plainText,1,w)
     return line sprintf("%*s",w-length(plainText),"")
 }
-function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tally,state) {
+function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tally,state,visible,columns) {
     heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
     if(width<70) heading="PING UTIL"
     locked=hosts>12 || width<80 || rows<20
@@ -502,14 +561,21 @@ function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tal
         tally[state]++
     }
     frame=sprintf("DASHBOARD  %d/%d [b/n]   UP %d  DOWN %d  WAIT %d  ISSUE %d   [t] %s\n",page+1,pages,tally["UP"],tally["DOWN"],tally["WAIT"],tally["ISSUE"],labels[rangeId])
-    room=int((rows-3-(bands-1))/bands)
-    tile=int((width-1-2*(across-1))/across)
-    for(b=0;b<bands && start+b*across<=hosts;b++) {
+    # Page capacity stays fixed, but the last page uses all available space.
+    visible=hosts-start+1
+    if(visible>capacity) visible=capacity
+    # Stack pairs unless the terminal is short or unusually wide. Keep pagination stable.
+    if(visible==2 && rows>=38 && width<6*rows) across=1
+    bands=int((visible+across-1)/across)
+    for(b=0;b<bands;b++) {
         if(b) frame=frame "\n"
-        for(c=0;c<across;c++) {
+        room=int((rows-3-(bands-1)+b)/bands)
+        columns=visible-b*across
+        if(columns>across) columns=across
+        tile=int((width-1-2*(columns-1))/columns)
+        for(c=0;c<columns;c++) {
             h=start+b*across+c
-            if(h>hosts) break
-            panel(h,tile,room-8)
+            panel(h,tile,room)
             for(i=1;i<=room;i++) band[i]=(c?band[i] "  ":"") pad(card[i],tile)
         }
         for(i=1;i<=room;i++) frame=frame band[i] "\n"
@@ -583,7 +649,7 @@ function advance(h,now) {
 }
 NF==1 { $1=tolower($1) }
 $1=="c" { if(!paused && !locked) { preferred=preferred=="g"?"c":"g"; page=0 }; next }
-$1=="t" { if(!paused && mode=="g") rangeId=rangeId%5+1; next }
+$1=="t" { if(!paused && mode=="g") rangeId=rangeId%ranges+1; next }
 $1=="f" { if(!paused && mode=="c") { filterId=filterId%5+1; page=0 }; next }
 $1~/^[nb]$/ { if(!paused) page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }

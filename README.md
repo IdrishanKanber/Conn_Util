@@ -8,8 +8,8 @@ Run the script directly or with Bash. The script uses Bash arrays and cannot run
 
 | Platform | Ping implementation | Default interval |
 | --- | --- | --- |
-| Linux | iputils `ping` with `stdbuf` from coreutils | 100 ms |
-| macOS | Native BSD `ping` for IPv4 and `ping6` for IPv6 | 100 ms |
+| Linux | iputils `ping` with `stdbuf` from coreutils | 1,000 ms |
+| macOS | Native BSD `ping` for IPv4 and `ping6` for IPv6 | 1,000 ms |
 | FreeBSD (experimental) | Native `ping` or `ping6`, one probe at a time per host | 1,000 ms |
 
 Linux loopback tests with Bash 3.2 and 5 covered IPv4 and IPv6 with iputils. Both shells also ran tests on Linux with simulated macOS and FreeBSD commands and output. Native BSD flag support, output buffering and probe timing still need verification on those systems.
@@ -17,7 +17,7 @@ Linux loopback tests with Bash 3.2 and 5 covered IPv4 and IPv6 with iputils. Bot
 On macOS you can select the system Bash explicitly.
 
 ```bash
-/bin/bash ./ping-util.sh -i 100 -t 1000 127.0.0.1 ::1
+/bin/bash ./ping-util.sh 127.0.0.1 ::1
 ```
 
 On FreeBSD install Bash if needed and keep the interval at least as long as the timeout. The following command also works on Linux and macOS.
@@ -78,13 +78,13 @@ Omit the preview switch to monitor. With an inventory, all selectors match only 
 ./ping-util.ps1 -IntervalMs 100 -TimeoutMs 1000 -Inventory hosts.txt 192.168.1.0/24
 ```
 
-Put options before addresses. The default timeout is 1,000 ms. Probes can overlap on Linux, macOS and PowerShell at the default 100 ms interval. Monitoring has no host limit by default (`0`). Use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
+Put options before addresses. The interval and timeout both default to 1,000 ms on all platforms. The examples above explicitly select a 100 ms interval. Probes can overlap on Linux, macOS and PowerShell when the interval is shorter than the timeout. Monitoring has no host limit by default (`0`). Use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
 
 ## Controls
 
 - **b** and **n** move to the previous and next page, wrapping at the ends. All targets continue to be monitored.
-- **c** switches between Dashboard and Compact. Dashboard shows up to four targets per page. A panel needs 80 columns and 20 rows. Two columns fit at 161 columns and two rows fit at 37 terminal rows. Above 12 targets or below the minimum panel size, only Compact is available.
-- **t** cycles the dashboard graphs through 10 seconds, 1 minute (default), 5 minutes, 15 minutes and 1 hour. The table always shows all six windows.
+- **c** switches between Dashboard and Compact. Dashboard shows up to four targets per page. A panel needs 80 columns and 20 rows. Two columns fit at 161 columns and two rows fit at 37 terminal rows. Pages with two targets stack the plots when there are at least 38 rows and fewer than six columns per row. Short or very wide terminals keep them side by side when space permits. Above 12 targets or below the minimum panel size, only Compact is available.
+- **t** cycles the dashboard graphs through 1 minute (default), 5 minutes, 15 minutes and 1 hour. The table always shows these four windows and the session.
 - **f** cycles through All, Up, Down, Wait and Issue in Compact. Issue includes transient loss, warnings and local errors. Totals cover all targets. Compact shows host, state, last RTT and session loss, adding consecutive misses and time since last reply when space allows. `Never` means no successful reply this session.
 - **p** freezes or resumes the display while monitoring continues. **q** and **Ctrl+C** exit and print a compact summary of all targets using the latest processed measurements. The summary ignores the current page, filter and pause state. Pending probes are not counted as lost.
 
@@ -94,13 +94,13 @@ When Bash sees a gap between two sequence numbers, it estimates each missing pro
 
 `WARN` indicates unrecognized or stalled ping output. Silence without a later sequence number or a pending probe cannot establish how many packets were sent. `ERROR` indicates a local failure or a stopped worker.
 
-Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. A missed probe takes priority and fills the column in red. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
+Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. Bar height follows the visible peak. Colors use fixed RTT thresholds. Replies below 30 ms stay green. Taller bars turn yellow at 30 ms, orange at 80 ms and red at 150 ms. A missed probe takes priority and fills the entire column in solid red. Panel dimensions adapt to terminal size and the number of hosts on the current page. The time axis always spans the selected window, including at startup. Unmeasured time stays blank on the left. Adjacent bars have equal widths and no separators. When each probe has its own slot, the chart rounds relative send times to the nearest probe interval to avoid gaps from small timing variations. Set NO_COLOR=1 to disable colors. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
 
 After five consecutive misses, the graph is replaced in place with the current outage duration, last successful RTT, consecutive misses and last seen time. The session counters and statistics remain visible. The host stays DOWN until five consecutive successful replies restore the graph. A miss resets the successful reply count without starting a new outage. Successful replies still count toward RTT and packet statistics. Down only describes ICMP reachability.
 
 The header shows current and worst consecutive misses as RUN. Probes counts completed measurements. Lost counts missed probes within each window. Min and Max use successful RTTs.
 
-Each row covers the last 10 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour or the entire session. A window shows `...` until its duration has elapsed. A dash means insufficient data. Loss includes only completed probes. Average RTT, jitter and percentiles use successful replies only. Jitter averages the absolute differences between successive successful RTTs.
+Each row covers the last 1 minute, 5 minutes, 15 minutes, 1 hour or the entire session. A window shows `...` until its duration has elapsed. A dash means insufficient data. Loss includes only completed probes. Average RTT, jitter and percentiles use successful replies only. Jitter averages the absolute differences between successive successful RTTs.
 
 **P95** and **P99** use the nearest rank. Sort the successful RTTs in ascending order and take the value at position `ceil(N × 0.95)` or `ceil(N × 0.99)`, counting from one. With fewer than 100 replies, P99 equals the largest RTT. Session percentiles retain a count per distinct RTT in memory.
 

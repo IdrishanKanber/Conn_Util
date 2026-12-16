@@ -2,7 +2,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=100,
+    [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=1000,
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
     [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
     [Alias('r')][ValidateNotNullOrEmpty()][string]$Results,
@@ -114,6 +114,7 @@ $Targets=$chosen
 
 class PingWindow {
     [Collections.Generic.SortedDictionary[double,long]]$Frequencies = [Collections.Generic.SortedDictionary[double,long]]::new()
+    [long]$LastAt
     [long]$Span
     [long]$Total
     [long]$Good
@@ -125,6 +126,7 @@ class PingWindow {
 
     PingWindow([long]$ms) { $this.Span=$ms }
     [void] Add([object]$sample) {
+        $this.LastAt=$sample.At
         $this.Total++
         if ($this.Span) { $this.Samples.Enqueue($sample) }
         if ($sample.Rtt -lt 0) { return }
@@ -184,7 +186,7 @@ function Get-Shade($v) {
     if ($v -ge 150) {91} elseif ($v -ge 80) {'38;5;208'} elseif ($v -ge 30) {93} else {92}
 }
 function Get-State($s) {
-    if ($s.Error) {'ERROR'} elseif (!$s.Windows[5].Total) {'WAIT'} elseif ($s.Offline) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
+    if ($s.Error) {'ERROR'} elseif (!$s.Windows[-1].Total) {'WAIT'} elseif ($s.Offline) {'DOWN'} elseif ($s.Run) {'LOSS'} else {'UP'}
 }
 function Get-Age($s,$now) {
     if ($s.Seen -lt 0) { return 'Never' }
@@ -227,10 +229,10 @@ function Get-Compact([long]$now,[switch]$Final) {
                 $status="`e[${color}m$status`e[0m"
                 if ($state -eq 'UP') { $lat="`e[$(Get-Shade $s.Last)m$lat`e[0m" }
             }
-            $entry="$($s.Name.PadRight($nameWidth)) $status $lat $(Format-Cell $s.Windows[5] 'PACKET LOSS' $now)"
+            $entry="$($s.Name.PadRight($nameWidth)) $status $lat $(Format-Cell $s.Windows[-1] 'PACKET LOSS' $now)"
             if ($extra) {
                 $seen=if ($state -in 'UP','WAIT') { '-' } else { Get-Age $s $now }
-                $run=if ($s.Windows[5].Total) { $s.Run } else { '-' }
+                $run=if ($s.Windows[-1].Total) { $s.Run } else { '-' }
                 $entry+=' {0,6} {1,8}' -f $run,$seen
             }
             $entry
@@ -266,8 +268,26 @@ function Add-Probe($s,[long]$at,[long]$ms) {
     $sample=@{At=$at; Rtt=[double]$v}
     foreach ($w in $s.Windows) { $w.Add($sample) }
 }
-function Get-Panel($s,$tile,$height,[long]$now) {
-    $session=$s.Windows[5]
+function Get-BarTint($ms) {
+    if ($ms -ge 150) {196} elseif ($ms -ge 115) {202} elseif ($ms -ge 80) {208}
+    elseif ($ms -ge 60) {214} elseif ($ms -ge 45) {220} elseif ($ms -ge 30) {226}
+    elseif ($ms -ge 20) {118} elseif ($ms -ge 10) {82} else {46}
+}
+function Format-Counter([string]$label,[string]$value,[int]$size,[int]$tone=0) {
+    $value=$value.PadLeft($size-$label.Length)
+    if ($colors -and $tone) { $label="`e[38;5;$($tone)m$label`e[0m" }
+    if ($colors) { return "$label`e[1m$value`e[0m" }
+    return $label+$value
+}
+function Get-Panel($s,$tile,$room,[long]$now) {
+    $margin=$room -ge 21
+    $height=$room-7-[int]$margin
+    $sw=[Math]::Max(24,[int][Math]::Floor($tile/5))
+    $left=$tile-$sw-3
+    $tableWidth=if ($left -ge 79) {$left} else {$tile}
+    $sep=' '*[int][math]::Floor(($tableWidth-79)/9)
+    $name=$s.Name
+    $session=$s.Windows[-1]
     $live=if ($s.Offline) { $now-$s.OutageStart } else { 0 }
     $down=$s.Down+$live
     $avail=if ($now -and $session.Total -and !$s.Error) { '{0:F2}%' -f (100*(1-$down/$now)) } else { '-' }
@@ -278,18 +298,35 @@ function Get-Panel($s,$tile,$height,[long]$now) {
         $color=switch ($state) { 'UP' {92} 'WAIT' {96} 'LOSS' {93} default {91} }
         $state="`e[${color}m$state`e[0m"
     }
-    "$($s.Name)  $state   LAST $last   LOSS$(Format-Cell $session 'PACKET LOSS' $now)   RUN $($s.Run)/$($s.Worst)"
+    if ($colors) { $name="`e[1;96m$name`e[0m" }
+    "$name  $state   LAST $last   LOSS$(Format-Cell $session 'PACKET LOSS' $now)   RUN $($s.Run)/$($s.Worst)"
+    $reachStart=if ($height -ge 20) { [Math]::Floor(($height-11)/2)+2 }
+        elseif ($height -ge 12) { [Math]::Floor(($height-11)/2)+5 } else { 5 }
     $side=@(
-        "Sent $($s.Sent)  Late $($s.Late)"
-        "Received $($session.Good)"
-        "Lost $($session.Total-$session.Good)"
-        "Availability $avail"
-        "Outages $($s.Outages)"
-        'Down {0:F2}s' -f ($down/1000)
-        'Longest {0:F2}s' -f ([Math]::Max([long]$s.Longest,[long]$live)/1000)
-        if (!$s.Offline) { "Last seen $seen" }
+        if ($height -ge 11) { if ($colors) { "`e[1;96mPACKETS`e[0m" } else { 'PACKETS' } }
+        Format-Counter Sent $s.Sent $sw
+        Format-Counter Received $session.Good $sw
+        Format-Counter Lost ($session.Total-$session.Good) $sw
+        Format-Counter Late $s.Late $sw
+        for ($i=5;$i -lt $reachStart;$i++) { '' }
+        if ($height -ge 11) { if ($colors) { "`e[1;96mREACHABILITY`e[0m" } else { 'REACHABILITY' } }
+        Format-Counter Availability $avail $sw
+        Format-Counter Outages $s.Outages $sw
+        Format-Counter Down ('{0:F2}s' -f ($down/1000)) $sw
+        Format-Counter Longest ('{0:F2}s' -f ([Math]::Max([long]$s.Longest,[long]$live)/1000)) $sw
+        Format-Counter 'Last seen' $seen $sw
     )
-    $left=$tile-26
+    if ($height -ge 20) {
+        $side+=@(
+            for ($i=$side.Count;$i -lt $height-6;$i++) { '' }
+            if ($colors) { "`e[1;96mRTT (ms)`e[0m" } else { 'RTT (ms)' }
+            Format-Counter Green '<30' $sw 46
+            Format-Counter Yellow '30-79' $sw 226
+            Format-Counter Orange '80-149' $sw 208
+            Format-Counter Red '>=150' $sw 196
+            Format-Counter Loss 'full height' $sw 196
+        )
+    }
     $info=[string[]]::new($height)
     if ($s.Error) {
         $info[1]=$s.Error.Substring(0,[Math]::Min($left,$s.Error.Length))
@@ -302,11 +339,24 @@ function Get-Panel($s,$tile,$height,[long]$now) {
     } else {
         $window=$s.Windows[$rangeId]
         $cols=$left-10
-        $bins=[double[]]::new($cols)
+        $axis=$labels[$rangeId]
+        $step=[Math]::Max([double]$IntervalMs,[double]($window.Span/$cols))
+        $slots=[Math]::Min([int]$cols,[int][Math]::Ceiling($window.Span/$IntervalMs))
+        # Keep all bars equally wide, including the first one.
+        $pitch=[int][Math]::Floor($cols/$slots)
+        $inset=' '*[int][Math]::Floor(($cols-$slots*$pitch)/2)
+        $cols=$slots*$pitch
+        $blank=' '*$pitch
+        $offset=[Math]::Floor(($now-$window.LastAt)/$step)
+        $bins=[double[]]::new($slots)
         [Array]::Fill($bins,[double]-2)
         $top=-1.0
         foreach ($sample in $window.Samples) {
-            $x=[Math]::Clamp([int][Math]::Floor(($now-$sample.At)*$cols/$window.Span),0,$cols-1)
+            # Align to the latest send when each probe has its own slot.
+            $age=if ($step -eq $IntervalMs) {
+                $offset+[Math]::Floor(($window.LastAt-$sample.At)/$step+0.5)
+            } else { [Math]::Floor(($now-$sample.At)/$step) }
+            $x=[Math]::Clamp([int]$age,0,$slots-1)
             $v=$sample.Rtt
             if ($v -gt $top) { $top=$v }
             if ($v -lt 0 -or ($bins[$x] -ne -1 -and $bins[$x] -lt $v)) { $bins[$x]=$v }
@@ -314,34 +364,39 @@ function Get-Panel($s,$tile,$height,[long]$now) {
         $scale=if ($top -gt 0) { $top*1.1 } else { 1 }
         $peak=if ($top -ge 0) { '{0:F2} ms' -f $top } else { '-' }
         $info[0]="RTT $($labels[$rangeId])   Peak $peak"
-        $info[$height-1]='         -'+$labels[$rangeId].PadRight($cols-4)+'now'
+        $info[$height-1]=$inset+'         -'+$axis.PadRight($cols-4)+'now'
         $bars=$height-2
+        $ticks=[Math]::Ceiling($bars/10)
         for ($r=1;$r -le $bars;$r++) {
-            $line='{0,7:F2} |' -f ($scale*$r/$bars)
-            for ($x=$cols-1;$x -ge 0;$x--) {
+            $tint=Get-BarTint ($scale*($r-1)/$bars)
+            $line=if ($r -eq $bars -or $r%$ticks -eq 0) { '{0,7:F2} |' -f ($scale*$r/$bars) } else { '        |' }
+            $line=$inset+$line
+            for ($x=$slots-1;$x -ge 0;$x--) {
                 $v=$bins[$x]
-                if ($v -eq -2) { $line+=' '; continue }
+                if ($v -eq -2) { $line+=$blank; continue }
                 $u=if ($v -lt 0) { 8 } else { [Math]::Floor($v/$scale*$bars*8+0.5)-($r-1)*8 }
                 if ($r -eq 1 -and $u -lt 1) { $u=1 }
-                if ($u -le 0) { $line+=' '; continue }
-                $block=' ▁▂▃▄▅▆▇█'[[Math]::Min(8,[int]$u)]
+                if ($u -le 0) { $line+=$blank; continue }
+                $block=([string]' ▁▂▃▄▅▆▇█'[[Math]::Min(8,[int]$u)]) * $pitch
                 if ($colors) {
-                    $color=if ($v -lt 0) { 91 } else { Get-Shade $v }
-                    $line+="`e[${color}m$block`e[0m"
+                    $color=if ($v -lt 0) { 196 } elseif ($u -le 8) { Get-BarTint $v } else { $tint }
+                    $line+="`e[38;5;${color}m$block`e[0m"
                 } else { $line+=$block }
             }
             $info[$height-1-$r]=$line
         }
     }
-    for ($i=0;$i -lt $height;$i++) { (Format-Width "$($info[$i])" $left)+"  $($side[$i])" }
-    'Window    Probes   Lost    Loss     Min     Avg     Max  Jitter     P95     P99'
-    for ($j=0;$j -lt 6;$j++) {
+    for ($i=0;$i -lt $height;$i++) { (Format-Width "$($info[$i])" $left)+"   $($side[$i])" }
+    if ($margin) { '' }
+    $header='Window ','   Probes','   Lost','    Loss','     Min','     Avg','     Max','  Jitter','     P95','     P99' -join $sep
+    if ($colors) { "`e[1m$header`e[0m" } else { $header }
+    for ($j=0;$j -lt $s.Windows.Count;$j++) {
         $w=$s.Windows[$j]
-        $row=$labels[$j].PadRight(7)
-        if ($now -lt $w.Span) { $row+'      ...    ...'+('     ...'*7); continue }
-        $row+='{0,9}{1,7}' -f $w.Total,($w.Total-$w.Good)
+        $row=$labels[$j].PadRight(7)+$sep
+        if ($now -lt $w.Span) { $row+'      ...'+$sep+'    ...'+(($sep+'     ...')*7); continue }
+        $row+=('{0,9}{1}{2,7}' -f $w.Total,$sep,($w.Total-$w.Good))
         foreach ($metric in 'PACKET LOSS','MIN','AVG RTT ms','MAX','JITTER ms','P95 ms','P99 ms') {
-            $row+=Format-Cell $w $metric $now
+            $row+=$sep+(Format-Cell $w $metric $now)
         }
         $row
     }
@@ -359,8 +414,10 @@ function Get-Dashboard([long]$now) {
     $pages=[int][Math]::Ceiling($states.Count/$capacity)
     $script:page=(($page%$pages)+$pages)%$pages
     $start=$page*$capacity
-    $room=[int][Math]::Floor(($rows-3-($bands-1))/$bands)
-    $tile=[int][Math]::Floor(($width-1-2*($across-1))/$across)
+    $visible=[Math]::Min([int]$capacity,[int]($states.Count-$start))
+    # Decide orientation after pagination so a final pair can also stack.
+    if ($visible -eq 2 -and $rows -ge 38 -and $width -lt 6*$rows) { $across=1 }
+    $bands=[int][Math]::Ceiling($visible/$across)
     $tally=@{UP=0;DOWN=0;WAIT=0;ISSUE=0}
     foreach ($s in $states) {
         $s.State=Get-State $s
@@ -371,11 +428,14 @@ function Get-Dashboard([long]$now) {
         "DASHBOARD  $($page+1)/$pages [b/n]   UP $($tally.UP)  DOWN $($tally.DOWN)  WAIT $($tally.WAIT)  ISSUE $($tally.ISSUE)   [t] $($labels[$rangeId])"
         for ($b=0;$b -lt $bands -and $start+$b*$across -lt $states.Count;$b++) {
             if ($b) { '' }
+            $room=[int][Math]::Floor(($rows-3-($bands-1)+$b)/$bands)
+            $columns=[Math]::Min([int]$across,[int]($visible-$b*$across))
+            $tile=[int][Math]::Floor(($width-1-2*($columns-1))/$columns)
             $band=[string[]]::new($room)
-            for ($c=0;$c -lt $across;$c++) {
+            for ($c=0;$c -lt $columns;$c++) {
                 $h=$start+$b*$across+$c
                 if ($h -ge $states.Count) { break }
-                $card=@(Get-Panel $states[$h] $tile ($room-8) $now)
+                $card=@(Get-Panel $states[$h] $tile $room $now)
                 for ($i=0;$i -lt $room;$i++) {
                     if ($c) { $band[$i]+='  ' }
                     $band[$i]+=Format-Width $card[$i] $tile
@@ -387,7 +447,7 @@ function Get-Dashboard([long]$now) {
     $lines -join "`n"
 }
 
-$labels='10s','1m','5m','15m','1h','Session'
+$labels='1m','5m','15m','1h','Session'
 $nameWidth=15
 $filters='ALL','UP','DOWN','WAIT','ISSUE'
 $filterId=0
@@ -395,13 +455,13 @@ $preferred='G'
 $mode='G'
 $locked=$false
 $page=0
-$rangeId=1
+$rangeId=0
 $states=@(foreach ($target in $Targets) {
     $address=[ipaddress]::Parse($target)
     $nameWidth=[Math]::Max($nameWidth,$target.Length)
     @{
         Name=$target; Address=$address; Pending=[Collections.Generic.Queue[object]]::new()
-        Windows=@(foreach ($ms in 10000,60000,300000,900000,3600000,0) { [PingWindow]::new($ms) })
+        Windows=@(foreach ($ms in 60000,300000,900000,3600000,0) { [PingWindow]::new($ms) })
         Sent=0; Late=0; Seen=-1; Outages=0; OutageStart=0; Down=0; Longest=0
         Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''
     }
@@ -435,7 +495,7 @@ try {
                 $page=0; $refreshAt=0
             }
             if (!$paused -and $mode -eq 'G' -and $key -eq 'T') {
-                $rangeId=($rangeId+1)%5; $refreshAt=0
+                $rangeId=($rangeId+1)%($labels.Count-1); $refreshAt=0
             }
             if (!$paused -and $mode -eq 'C' -and $key -eq 'F') {
                 $filterId=($filterId+1)%$filters.Count; $page=0; $refreshAt=0
