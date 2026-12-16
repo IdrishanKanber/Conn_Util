@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux iputils ping, Bash 5 and awk. All durations on the command line are ms.
+# Bash 3.2+, awk and native ping. All durations on the command line are ms.
 set -u
 export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
@@ -8,7 +8,9 @@ usage() {
     echo "-m limits the number of monitored hosts (default: unlimited). -l previews the selection without pinging."
 }
 fail() { echo "$*" >&2; exit 2; }
+platform=$(uname -s)
 interval=100 timeout=1000 limit=0 file='' report='' preview=0 max_expand=65536
+if [[ $platform == FreeBSD ]]; then interval=1000; fi
 while getopts ':i:t:m:f:r:lh' opt; do
     case $opt in
         i) interval=$OPTARG ;;
@@ -43,7 +45,7 @@ ipv4() {
 address_key() {
     if ipv4 "$1"; then key=$value; return; fi
     [[ $1 == *:* && $1 =~ ^[A-Fa-f0-9:.]+$ ]] || fail "Invalid IP: $1"
-    local addr=${1,,}
+    local addr=$1
     if [[ $addr == *.* ]]; then
         ipv4 "${addr##*:}" || fail "Invalid IP: $1"
         printf -v addr '%s:%x:%x' "${addr%:*}" "$((value>>16))" "$((value&65535))"
@@ -56,6 +58,7 @@ address_key() {
             return n
         }
         BEGIN {
+            ip=tolower(ip)
             sides=split(ip,p,"::")
             l=groups(p[1],left); r=groups(p[2],right)
             if(sides>2 || (sides==1 ? l!=8 : l+r>=8)) exit 1
@@ -66,7 +69,9 @@ address_key() {
         }') || fail "Invalid IP: $1"
 }
 
-declare -A exact=() seen=()
+# Bash 3.2 has no associative arrays. Only canonical numeric/hex keys
+# reach these variable names. A per-process prefix avoids inherited flags.
+mark="ping_util_$$_"
 declare -a lower=() upper=() selected=()
 if [[ $file && ( ! -f $file || ! -r $file ) ]]; then fail "Cannot read inventory: $file"; fi
 for selector; do
@@ -84,18 +89,19 @@ for selector; do
             [[ $right == *.* ]] || right=${left%.*}.$right
             ipv4 "$right" && (( value >= low )) || fail "Invalid range: $selector"
             lower+=("$low"); upper+=("$value") ;;
-        *) address_key "$selector"; exact[$key]=1 ;;
+        *) address_key "$selector"; printf -v "${mark}exact_${key//:/_}" %s 1 ;;
     esac
 done
 filters=$#
 consider() {
     local ip=$1 j matched=0
     address_key "$ip"
-    [[ ${seen[$key]+yes} ]] && return
-    seen[$key]=1
-    if [[ $filters != 0 && ! ${exact[$key]+yes} ]]; then
+    local seen="${mark}seen_${key//:/_}" exact="${mark}exact_${key//:/_}"
+    [[ ${!seen-} ]] && return
+    printf -v "$seen" %s 1
+    if [[ $filters != 0 && ! ${!exact-} ]]; then
         if [[ $key != :* ]]; then
-            for j in "${!lower[@]}"; do
+            for ((j=0; j<${#lower[@]}; j++)); do
                 if (( key>=lower[j] && key<=upper[j] )); then matched=1; break; fi
             done
         fi
@@ -145,8 +151,9 @@ elif [[ ! $report ]]; then
         (( expanded + count <= max_expand )) || fail "Expanded range exceeds safety limit of $max_expand hosts"
         expanded=$((expanded + count))
         for ((n=low; n<=high; n++)); do
-            [[ ${seen[$n]+yes} ]] && continue
-            seen[$n]=1
+            seen="${mark}seen_$n"
+            [[ ${!seen-} ]] && continue
+            printf -v "$seen" %s 1
             printf -v ip '%d.%d.%d.%d' "$(((n>>24)&255))" "$(((n>>16)&255))" "$(((n>>8)&255))" "$((n&255))"
             selected+=("$ip")
         done
@@ -156,21 +163,63 @@ fi
 set -- "${selected[@]}"
 if (( preview )); then printf '%s\n' "$@"; exit 0; fi
 (( limit == 0 || $# <= limit )) || fail "Selected $# hosts, exceeding -m $limit. Narrow the selection."
-command -v ping >/dev/null || { echo 'Install Linux iputils ping.' >&2; exit 1; }
-printf -v seconds '%d.%03d' "$((interval/1000))" "$((interval%1000))"
-opts=()
-if awk -W version 2>&1 | grep -qi '^mawk'; then opts=(-W interactive); fi
+configure_ping() {
+    local ip
+    mode=continuous cmd6=ping
+    (( interval > timeout )) && mode=single
+    printf -v seconds '%d.%03d' "$((interval/1000))" "$((interval%1000))"
+    case $platform in
+        Linux)
+            printf -v deadline '%d.%03d' "$((timeout/1000))" "$((timeout%1000))"
+            miss=1
+            if [[ $mode == continuous ]]; then
+                command -v stdbuf >/dev/null || fail 'Install coreutils (stdbuf) and iputils ping.'
+            fi ;;
+        Darwin|FreeBSD)
+            deadline=$timeout miss=2
+            if [[ $platform == FreeBSD ]]; then
+                (( interval >= timeout )) || fail 'FreeBSD requires interval >= timeout. Try -i 1000 -t 1000.'
+                mode=single
+            fi
+            if [[ $platform == Darwin ]] || command -v ping6 >/dev/null; then cmd6=ping6; fi ;;
+        *) fail "Unsupported ping implementation on $platform" ;;
+    esac
+    for ip; do
+        if [[ $ip == *:* ]]; then
+            command -v "$cmd6" >/dev/null || fail "IPv6 requires $cmd6 on $platform"
+        else
+            command -v ping >/dev/null || fail 'ping is required'
+        fi
+    done
+    if (( BASH_VERSINFO[0] < 5 )) || [[ $platform == Darwin ]]; then
+        perl -MTime::HiRes -e 1 2>/dev/null || fail 'Perl with Time::HiRes is required for timestamps'
+    fi
+}
+configure_ping "$@"
+now() {
+    if (( BASH_VERSINFO[0] >= 5 )); then
+        timestamp=$EPOCHREALTIME
+    else
+        timestamp=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+    fi
+}
+# Only mawk needs interactive mode. Some BSD awks interpret version as a program.
+awk_flags=''
+if awk -W version </dev/null 2>&1 | grep -qi '^mawk'; then awk_flags='-W interactive'; fi
 tty=0
 [[ -t 1 && ${TERM:-dumb} != dumb ]] && tty=1
 width=$(tput cols 2>/dev/null || echo 100)
 pids=()
+work=$(mktemp -d "${TMPDIR:-/tmp}/ping-util.XXXXXXXX") || fail 'Cannot create temporary directory'
+mkfifo "$work/events" || { rmdir "$work"; fail 'Cannot create event pipe'; }
 cleanup() {
     trap - EXIT
     trap '' INT TERM HUP
     if [[ ${terminal_state:-} ]]; then stty "$terminal_state"; fi
     # Queue the snapshot before shutting down workers, which emit STOP on exit.
     if [[ ${summary:-0} == 1 ]]; then
-        printf 'q %s\n' "$EPOCHREALTIME" >&3
+        now
+        printf 'q %s\n' "$timestamp" >&3
     fi
     if (( ${#pids[@]} )); then
         kill "${pids[@]}" 2>/dev/null
@@ -178,11 +227,14 @@ cleanup() {
     fi
     exec 3>&-
     wait "$renderer" 2>/dev/null
+    rm -f "$work/events" "$work"/probe.*
+    rmdir "$work"
     if (( tty && ! ${summary:-0} )); then printf '\033[0m\033[?25h\033[?1049l'; fi
 }
 
 # One event stream keeps all hosts on the same refresh clock.
-exec 3> >(trap '' INT; exec awk "${opts[@]}" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
+# Bash 3 cannot wait for a process substitution. Use a waitable background job.
+(trap '' INT; exec awk $awk_flags -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
@@ -471,10 +523,14 @@ function show(    keys) {
     fflush()
 }
 # Map 16-bit sequence numbers into the epoch nearest the latest probe.
-function ingest(h,seq,estimate,rtt,    n,k,j) {
-    if(!(h in first)) first[h]=high[h]=seq
+function sequence(h,seq,    n) {
     n=seq+65536*int((high[h]-seq+32768)/65536)
     if(n-high[h]>32768) n-=65536
+    return n
+}
+function ingest(h,seq,estimate,rtt,    n,k,j) {
+    if(!(h in first)) first[h]=high[h]=seq
+    n=sequence(h,seq)
     # A late echo can arrive after its loss was finalized. Count it once.
     if(n<first[h]) {
         if(rtt>=0 && ((h SUBSEP seq) in missedSeq) && missedSeq[h,seq]==n) {
@@ -483,27 +539,51 @@ function ingest(h,seq,estimate,rtt,    n,k,j) {
         }
         return
     }
-    # Bridge gaps from the next known timestamp, keeping late replies eligible.
-    for(j=high[h]+1;j<n;j++) sent[h,j]=estimate-(n-j)*interval
+    # Reserve space for reordering. A missing line does not prove a send.
+    for(j=high[h]+1;j<n;j++) gap[h,j]=estimate+timeout
     if(n>high[h]) high[h]=n
     k=h SUBSEP n
+    delete gap[k]
     if(!(k in sent) || (rtt>=0 && !(k in reply))) sent[k]=estimate
     if(rtt>=0 && rtt/1000>=timeout) delayed[k]=1
     if(rtt>=0 && rtt/1000<timeout && !(k in reply)) reply[k]=rtt
 }
-function flushhost(h,now,    k) {
+function flushhost(h,now,    k,u) {
     while(h in first && first[h]<=high[h]){
         k=h SUBSEP first[h]
+        u=h SUBSEP (first[h]%65536)
+        # Do not turn an interrupted or unreadable probe into a loss.
+        if((error[h] || (k in sent && u in uncertain && uncertain[u]>=sent[k])) && !(k in reply) && !(k in delayed) && !(k in completed)) {
+            if(!error[h] && now<sent[k]+timeout) break
+            delete sent[k]
+            delete uncertain[u]
+            delete gap[k]
+            first[h]++
+            continue
+        }
+        if(k in gap) {
+            if(now<gap[k]) break
+            diagnostic[h]="missing ping output"
+            delete gap[k]
+            first[h]++
+            continue
+        }
         if(!(k in reply) && now<sent[k]+timeout) break
         if(!(k in reply)) {
             if(k in delayed) late[h]++
             else missedSeq[h,first[h]%65536]=first[h]
         }
-        delete delayed[k]
+        delete delayed[k]; delete uncertain[u]; delete completed[k]
         record(h,(k in reply)?reply[k]:-1,sent[k])
         delete reply[k]; delete sent[k]; first[h]++
     }
 }
+function advance(h,now) {
+    if(!error[h] && now-(seen[h]?seen[h]:began)>interval+timeout+0.5)
+        diagnostic[h]="no ping output"
+    flushhost(h,now)
+}
+NF==1 { $1=tolower($1) }
 $1=="c" { if(!paused && !locked) { preferred=preferred=="g"?"c":"g"; page=0 }; next }
 $1=="t" { if(!paused && mode=="g") rangeId=rangeId%5+1; next }
 $1=="f" { if(!paused && mode=="c") { filterId=filterId%5+1; page=0 }; next }
@@ -512,7 +592,7 @@ $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
     clockNow=$2
     elapsed=began?clockNow-began:0
-    for(i=1;i<=hosts;i++) if(!error[i]) flushhost(i,clockNow)
+    for(i=1;i<=hosts;i++) advance(i,clockNow)
     filterId=1
     page=0
     compactView(1)
@@ -526,41 +606,61 @@ $1=="tick" {
     clockNow=$2
     if(!began) began=$2
     elapsed=$2-began
-    for(i=1;i<=hosts;i++) { if(!error[i]) flushhost(i,$2); expire(i,$2) }
+    for(i=1;i<=hosts;i++) { advance(i,$2); expire(i,$2) }
     if(!paused) { draw(); show() }
     next
 }
-# Single-probe workers report actual start times and completed outcomes.
-$2=="RESULT" {
-    ingest($1,$3+0,$4+0,$5+0)
-    next
+# Continuous adapters use the timestamp of the line, not the next screen tick.
+function sample(h,seq,t,estimate,ms) {
+    seen[h]=t
+    if(diagnostic[h]=="no ping output") delete diagnostic[h]
+    ingest(h,seq,estimate,ms)
 }
-$2=="ping:" {
-    diagnostic[$1]=substr($0,length($1)+2)
-    next
-}
-$2=="STOP" {
-    error[$1]=diagnostic[$1]?diagnostic[$1]:"ping stopped"
-    next
-}
-match($0,/icmp_seq=[0-9]+/) {
-    seq=substr($0,RSTART+9,RLENGTH-9)+0
-    t=substr($2,2)+0
-    if(!t) next
-    delete diagnostic[$1]
-    if(match($0,/time[=<][0-9.]+ ms/)) {
-        ms=substr($0,RSTART+5)+0
-        ingest($1,seq,t-ms/1000,ms)
-    } else if(index($0,"no answer yet for icmp_seq=")) {
-        # Only -O reports the preceding probe at the next send.
-        ingest($1,seq,t-interval,-1)
-    } else {
-        # An ICMP error can arrive immediately. Allow the full reply window.
-        ingest($1,seq,t,-1)
+function parse_stream(h,t,    seq,ms) {
+    # Both iputils -O and Darwin report the previous probe at the next send.
+    if(NF==7 && $3=="Request" && $4=="timeout" && $5=="for" && $6~/^(icmp_)?seq$/ && $7~/^[0-9]+$/) {
+        sample(h,$7+0,t,t-interval,-1)
+        return
     }
+    if(match($0,/ icmp_seq=[0-9]+([,[:space:]]|$)/)) {
+        seq=substr($0,RSTART+10,RLENGTH-10)+0
+        if($3~/^[0-9]+$/ && $4=="bytes" && $5=="from" && match($0,/ time[=<][0-9]+([.][0-9]+)? ms/)) {
+            ms=substr($0,RSTART+6)+0
+            sample(h,seq,t,t-ms/1000,ms)
+            return
+        }
+        if(NF==7 && $3=="no" && $4=="answer" && $5=="yet" && $6=="for") {
+            sample(h,seq,t,t-interval,-1)
+            return
+        }
+        if($3=="From" && $0~/ (Destination .* Unreachable|Time to live exceeded|Hop limit exceeded|Packet too big|Frag needed)/) {
+            # ICMP errors may arrive before a valid echo.
+            sample(h,seq,t,t,-1)
+            return
+        }
+    }
+    # Unrecognized output may precede the pending notice. Keep one timestamp
+    # per wire sequence so a stale warning cannot mask a loss after wrap.
+    if(match($0,/(icmp_)?seq[=[:space:]]+[0-9]+/)) {
+        seq=substr($0,RSTART,RLENGTH)
+        sub(/^[^0-9]+/,"",seq)
+        if(seq+0<65536) uncertain[h,seq+0]=t
+    }
+    diagnostic[h]="unsupported ping output"
 }
-')
+$2=="RESULT" {
+    sample($1,$3+0,$4+0,$4+0,$5+0)
+    completed[$1,sequence($1,$3+0)]=1
+    next
+}
+$2=="ping:" || $2=="ping6:" { error[$1]=substr($0,length($1)+2); next }
+$2=="STOP" { if(!error[$1]) error[$1]="ping stopped"; next }
+$2~/^PING6?$/ || $3~/^PING6?$/ { next }
+$2~/^\[[0-9]+([.][0-9]+)?\]$/ { parse_stream($1,substr($2,2)+0); next }
+{ diagnostic[$1]="unsupported ping output" }
+') < "$work/events" &
 renderer=$!
+exec 3> "$work/events"
 resize() { printf 'size %s %s\n' "$(tput cols 2>/dev/null || echo 100)" "$(tput lines 2>/dev/null || echo 24)" >&3; }
 trap cleanup EXIT
 # Read Ctrl+C as a key so the terminal does not interrupt the renderer or ping workers.
@@ -575,30 +675,37 @@ if (( tty )); then printf '\033[?1049h\033[?25l'; fi
 # With a long interval, -O would report a missing probe too late. Use
 # an explicit per-probe deadline and sleep only the remainder of the interval.
 spaced_probes() {
-    local id=$1 ip=$2 seq=0 child='' fd start remaining delay deadline line ms reason rc
+    local id=$1 ip=$2 cmd=$3 seq=0 child='' start remaining delay line ms reason rc summary_seen
     trap 'if [[ $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 0' TERM INT HUP
-    printf -v deadline '%d.%03d' "$((timeout/1000))" "$((timeout%1000))"
+    mkfifo "$work/probe.$id" || { printf '%s STOP\n' "$id" >&3; return; }
     while :; do
         seq=$(((seq+1)%65536))
-        ms=-1 reason=''
-        start=$EPOCHREALTIME
-        exec {fd}< <(LC_ALL=C exec ping -n -c 1 -W "$deadline" "$ip" 2>&1 3>&-)
+        ms=-1 reason='' summary_seen=0
+        now; start=$timestamp
+        LC_ALL=C "$cmd" -n -c 1 -W "$deadline" "$ip" > "$work/probe.$id" 2>&1 3>&- &
         child=$!
         while IFS= read -r line; do
-            if [[ $line =~ time[=\<]([0-9.]+)[[:space:]]ms ]]; then
+            if [[ $line == *" bytes from "*" icmp_seq="* &&
+                  $line =~ [[:space:]]time[=\<]([0-9]+([.][0-9]+)?)[[:space:]]ms ]]; then
                 ms=${BASH_REMATCH[1]}
-            elif [[ $line == ping:* ]]; then
-                reason=${line#ping: }
+            elif [[ $line == ping:* || $line == ping6:* ]]; then
+                reason=${line#*: }
+            # A miss exit code alone can also mean an unsupported option.
+            elif [[ $line == "1 packets transmitted, 0 received,"* ||
+                    $line == "1 packets transmitted, 0 packets received,"* ||
+                    $line == "1 packets transmitted, 1 packets received,"*"1 packets out of wait time"* ]]; then
+                summary_seen=1
             fi
-        done <&"$fd"
-        exec {fd}<&-
+        done < "$work/probe.$id"
         wait "$child"; rc=$?; child=''
-        if (( rc>1 )) || [[ $rc == 0 && $ms == -1 ]] || [[ $reason && $ms == -1 ]]; then
+        if [[ $reason || ( $rc != 0 && $rc != "$miss" ) ||
+              ( $ms == -1 && $summary_seen == 0 ) || ( $rc == "$miss" && $ms != -1 ) ]]; then
             printf '%s ping: %s\n%s STOP\n' "$id" "${reason:-invalid ping result}" "$id" >&3
             return
         fi
         printf '%s RESULT %d %s %s\n' "$id" "$seq" "$start" "$ms" >&3
-        remaining=$((interval*1000 - (${EPOCHREALTIME/./} - ${start/./})))
+        now
+        remaining=$((interval*1000 - (${timestamp/./} - ${start/./})))
         if (( remaining>0 )); then
             printf -v delay '%d.%06d' "$((remaining/1000000))" "$((remaining%1000000))"
             sleep "$delay" 3>&- &
@@ -607,25 +714,49 @@ spaced_probes() {
         fi
     done
 }
-id=0
-for ip; do
-    ((++id))
-    if (( interval>timeout )); then
-        spaced_probes "$id" "$ip" &
-        pids+=("$!")
-        continue
+start_probe_worker() {
+    local id=$1 ip=$2 cmd=ping
+    [[ $ip == *:* ]] && cmd=$cmd6
+    if [[ $mode == single ]]; then
+        spaced_probes "$id" "$ip" "$cmd" &
+    elif [[ $platform == Darwin ]]; then
+        # Native BSD ping has no iputils -D timestamps. Stamp each line once
+        # in a persistent reader, without starting a clock process per packet.
+        LC_ALL=C "$cmd" -n -i "$seconds" "$ip" \
+            > >(perl -MTime::HiRes=time -e '
+                $|=1; my $id=shift;
+                while (<STDIN>) {
+                    if (/^ping6?:/) { print "$id $_" }
+                    else { printf "%s [%.6f] %s", $id, time, $_ }
+                }
+                print "$id STOP\n"
+            ' "$id" >&3) 2>&1 3>&- &
+    else
+        LC_ALL=C stdbuf -oL ping -n -D -O -i "$seconds" "$ip" \
+            > >(while IFS= read -r line; do printf '%s %s\n' "$id" "$line" >&3; done
+                printf '%s STOP ping stopped\n' "$id" >&3) 2>&1 3>&- &
     fi
-    LC_ALL=C stdbuf -oL ping -n -D -O -i "$seconds" "$ip" \
-        > >(while IFS= read -r line; do printf '%s %s\n' "$id" "$line" >&3; done
-            printf '%s STOP ping stopped\n' "$id" >&3) 2>&1 3>&- &
     pids+=("$!")
-done
+}
+id=0
+for ip; do start_probe_worker "$((++id))" "$ip"; done
+# Bash 3 only accepts whole seconds for read -t. Keep the refresh clock
+# independent of keyboard input on older shells.
+if (( BASH_VERSINFO[0] < 5 )); then
+    perl -MTime::HiRes=time,sleep -e '$|=1; while (1) {printf "tick %.6f\n",time; sleep 0.5}' >&3 &
+    pids+=("$!")
+    read_key() { IFS= read -rsn1 key; }
+else
+    read_key() {
+        printf 'tick %s\n' "$EPOCHREALTIME" >&3 || exit 1
+        IFS= read -rsn1 -t 0.5 key
+    }
+fi
 while :; do
-    printf 'tick %s\n' "$EPOCHREALTIME" >&3 || exit 1
-    if IFS= read -rsn1 -t 0.5 key; then
-        case ${key,,} in
-            q|$'\003') summary=1; break ;;
-            t|c|p|n|b|f) printf '%s\n' "${key,,}" >&3 ;;
+    if read_key; then
+        case $key in
+            q|Q|$'\003') summary=1; break ;;
+            [tTcCpPnNbBfF]) printf '%s\n' "$key" >&3 ;;
         esac
     elif (( $? == 1 )); then
         sleep 0.5

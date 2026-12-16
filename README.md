@@ -1,6 +1,30 @@
 # Ping Util
 
-Monitor known IP addresses in a terminal with Bash 5 and Linux iputils, or PowerShell 7. No measurement history is saved between runs.
+Monitor IP addresses in a terminal with Bash 3.2 or later, or PowerShell 7. No measurement history is saved between runs.
+
+## Run the Bash version
+
+Run the script directly or with Bash. The script uses Bash arrays and cannot run under POSIX `sh`. It uses `awk`, standard terminal utilities, and temporary named pipes for communication. macOS and Bash versions before 5 also require Perl with `Time::HiRes` for fractional timestamps.
+
+| Platform | Ping implementation | Default interval |
+| --- | --- | --- |
+| Linux | iputils `ping` with `stdbuf` from coreutils | 100 ms |
+| macOS | Native BSD `ping` for IPv4 and `ping6` for IPv6 | 100 ms |
+| FreeBSD (experimental) | Native `ping` or `ping6`, one probe at a time per host | 1,000 ms |
+
+Linux loopback tests with Bash 3.2 and 5 covered IPv4 and IPv6 with iputils. Both shells also ran tests on Linux with simulated macOS and FreeBSD commands and output. Native BSD flag support, output buffering and probe timing still need verification on those systems.
+
+On macOS you can select the system Bash explicitly.
+
+```bash
+/bin/bash ./ping-util.sh -i 100 -t 1000 127.0.0.1 ::1
+```
+
+On FreeBSD install Bash if needed and keep the interval at least as long as the timeout. The following command also works on Linux and macOS.
+
+```bash
+./ping-util.sh -i 1000 -t 1000 127.0.0.1 ::1
+```
 
 ## Select hosts
 
@@ -54,7 +78,7 @@ Omit the preview switch to monitor. With an inventory, all selectors match only 
 ./ping-util.ps1 -IntervalMs 100 -TimeoutMs 1000 -Inventory hosts.txt 192.168.1.0/24
 ```
 
-Put options before addresses. The defaults are 100 ms between probes per host and 1,000 ms for a reply. Probes can overlap. Monitoring has no host limit by default (`0`); use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
+Put options before addresses. The default timeout is 1,000 ms. Probes can overlap on Linux, macOS and PowerShell at the default 100 ms interval. Monitoring has no host limit by default (`0`). Use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
 
 ## Controls
 
@@ -65,6 +89,8 @@ Put options before addresses. The defaults are 100 ms between probes per host an
 - **p** freezes or resumes the display while monitoring continues. **q** and **Ctrl+C** exit and print a compact summary of all targets using the latest processed measurements. The summary ignores the current page, filter and pause state. Pending probes are not counted as lost.
 
 ## Dashboard
+
+In Bash, `WARN` indicates missing, unrecognized or stalled ping output. `ERROR` indicates a local failure or a stopped worker. Silence alone cannot confirm packet loss. If the native ping command omits timeout reports, an unreachable host may show `WARN` and the loss percentage may understate the problem.
 
 Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. A missed probe takes priority and fills the column in red. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
 
@@ -91,7 +117,7 @@ The counters next to the graph cover the session for that address.
 
 ## Compare with ping and mtr
 
-For a local baseline, run these commands in separate terminals. Use the same address, a 1 second interval and a 1 second timeout. Stop Ping Util with **q** when the Session row reaches 10 completed probes. Pause first if you want to inspect that row. The exit summary shows the latest state, last RTT and session loss.
+For a local Linux baseline, run these commands in separate terminals. The iputils `-W 1` timeout is in seconds. The BSD commands used by the script take milliseconds. Stop Ping Util with **q** when the Session row reaches 10 completed probes. Pause first if you want to inspect that row. The exit summary shows the latest state, last RTT and session loss.
 
 ```bash
 ping -n -c 10 -i 1 -W 1 127.0.0.1
