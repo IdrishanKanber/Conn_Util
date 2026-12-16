@@ -208,7 +208,7 @@ awk_flags=''
 if awk -W version </dev/null 2>&1 | grep -qi '^mawk'; then awk_flags='-W interactive'; fi
 tty=0
 [[ -t 1 && ${TERM:-dumb} != dumb ]] && tty=1
-width=$(tput cols 2>/dev/null || echo 100)
+width=100
 pids=()
 work=$(mktemp -d "${TMPDIR:-/tmp}/ping-util.XXXXXXXX") || fail 'Cannot create temporary directory'
 mkfifo "$work/events" || { rmdir "$work"; fail 'Cannot create event pipe'; }
@@ -234,6 +234,7 @@ cleanup() {
 
 # One event stream keeps all hosts on the same refresh clock.
 # Bash 3 cannot wait for a process substitution. Use a waitable background job.
+# Keep the output terminal on fd 4 since awk reads events from a pipe.
 (trap '' INT; exec awk $awk_flags -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
@@ -601,9 +602,24 @@ $1=="q" {
     fflush()
     next
 }
+function terminalSize(    cmd,line,dims) {
+    cmd="stty size 2>/dev/null <&4"
+    if ((cmd | getline line)>0 && split(line,dims," ")==2 &&
+        dims[1]+0>0 && dims[2]+0>0 && (rows!=dims[1] || width!=dims[2])) {
+        rows=dims[1]+0
+        width=dims[2]+0
+    }
+    close(cmd)
+}
+$1=="resize" { nextSizeCheck=0; next }
 $1=="size" { if($2>0) width=$2; if($3>0) rows=$3; next }
 $1=="tick" {
     clockNow=$2
+    # Coalesce resize bursts and recover even if WINCH never reaches Bash.
+    if(tty && clockNow>=nextSizeCheck) {
+        terminalSize()
+        nextSizeCheck=clockNow+2
+    }
     if(!began) began=$2
     elapsed=$2-began
     for(i=1;i<=hosts;i++) { advance(i,$2); expire(i,$2) }
@@ -658,17 +674,15 @@ $2=="STOP" { if(!error[$1]) error[$1]="ping stopped"; next }
 $2~/^PING6?$/ || $3~/^PING6?$/ { next }
 $2~/^\[[0-9]+([.][0-9]+)?\]$/ { parse_stream($1,substr($2,2)+0); next }
 { diagnostic[$1]="unsupported ping output" }
-') < "$work/events" &
+') 4>&1 < "$work/events" &
 renderer=$!
 exec 3> "$work/events"
-resize() { printf 'size %s %s\n' "$(tput cols 2>/dev/null || echo 100)" "$(tput lines 2>/dev/null || echo 24)" >&3; }
 trap cleanup EXIT
 # Read Ctrl+C as a key so the terminal does not interrupt the renderer or ping workers.
 if [[ -t 0 ]]; then
     terminal_state=$(stty -g) && stty intr undef
 fi
-trap resize WINCH
-resize
+trap 'printf "resize\n" >&3' WINCH
 trap 'summary=1; exit 0' INT
 trap 'exit 0' TERM HUP
 if (( tty )); then printf '\033[?1049h\033[?25l'; fi
