@@ -194,7 +194,7 @@ function Get-State($s) {
 }
 function Get-Age($s,$now) {
     if ($s.Seen -lt 0) { return 'Never' }
-    '{0:F2}s' -f ([Math]::Max([long]0,($now-$s.Seen))/1000)
+    '{0:F2}s' -f ([Math]::Max(0.0,[double]($now-$s.Seen))/1000)
 }
 function Get-Compact([long]$now,[switch]$Final) {
     $tally=@{UP=0; DOWN=0; WAIT=0; ISSUE=0}
@@ -245,7 +245,7 @@ function Get-Compact([long]$now,[switch]$Final) {
         $entries -join '  '
     }
 }
-function Add-Probe($s,[long]$at,[long]$ms) {
+function Add-Probe($s,[long]$at,[double]$ms) {
     $v=-1
     if ($ms -ge 0 -and $ms -lt $TimeoutMs) {
         $v=$ms
@@ -256,7 +256,7 @@ function Add-Probe($s,[long]$at,[long]$ms) {
             $s.Recovery=0
             $duration=$s.Seen-$s.OutageStart
             $s.Down+=$duration
-            $s.Longest=[Math]::Max([long]$s.Longest,$duration)
+            $s.Longest=[Math]::Max([double]$s.Longest,[double]$duration)
         }
         $s.Run=0
     } else {
@@ -292,7 +292,8 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
     # Keep send order. At exit skip unfinished probes without hiding later results.
     while ($s.Pending.Count) {
         $p=$s.Pending.Peek()
-        $expired=($now-$p.At) -ge $TimeoutMs
+        $expired=if ($p.Timer) { $p.Timer.ElapsedMilliseconds -ge $TimeoutMs }
+            else { ($now-$p.At) -ge $TimeoutMs }
         if (!$Final -and !$expired -and !$p.Task.IsCompleted) { break }
         $null=$s.Pending.Dequeue()
         try {
@@ -308,7 +309,9 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
                     Set-ProbeError $s $now $status -Permanent:$permanent
                     continue
                 }
-                $ms=if ($status -eq 'Success') { $reply.RoundtripTime } else { -1 }
+                $ms=if ($status -ne 'Success') { -1 }
+                    elseif ($p.Timer) { $p.Timer.ElapsedTicks * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
+                    else { $reply.RoundtripTime }
             }
             # An older outstanding request cannot clear a more recent send error.
             if (!$s.Fatal -and $p.At -ge $s.RetryAt) {
@@ -367,7 +370,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         Format-Counter Availability $avail $sw
         Format-Counter Outages $s.Outages $sw
         Format-Counter Down ('{0:F2}s' -f ($down/1000)) $sw
-        Format-Counter Longest ('{0:F2}s' -f ([Math]::Max([long]$s.Longest,[long]$live)/1000)) $sw
+        Format-Counter Longest ('{0:F2}s' -f ([Math]::Max([double]$s.Longest,[double]$live)/1000)) $sw
         Format-Counter 'Last seen' $seen $sw
     )
     if ($height -ge 20) {
@@ -520,6 +523,38 @@ $states=@(foreach ($target in $Targets) {
         Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''; Fatal=$false; RetryAt=0
     }
 })
+# A PowerShell script block cannot run on an arbitrary completion thread.
+# Stop the clock in .NET, before the UI or the ordered queue observes the task.
+$preciseTiming=[Diagnostics.Stopwatch]::IsHighResolution
+if ($preciseTiming -and !('PingUtil.EndpointClock' -as [type])) {
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Threading.Tasks;
+
+namespace PingUtil {
+    public static class EndpointClock {
+        public static async Task<PingReply> SendAsync(Ping client, IPAddress address,
+                                                      int timeout, Stopwatch timer) {
+            timer.Start();
+            try {
+                return await client.SendPingAsync(address, timeout).ConfigureAwait(false);
+            } finally {
+                timer.Stop();
+            }
+        }
+    }
+}
+'@
+    } catch {
+        $preciseTiming=$false
+    }
+}
+if (!$preciseTiming) {
+    Write-Warning 'High-resolution timing unavailable. Using whole-millisecond .NET RTT.'
+}
 $screen=![Console]::IsOutputRedirected -and $Host.Name -eq 'ConsoleHost'
 $vt=$screen -and $Host.UI.SupportsVirtualTerminal
 $colors=$vt -and !$env:NO_COLOR
@@ -577,10 +612,15 @@ try {
                 $client=$null
                 try {
                     $client=[Net.NetworkInformation.Ping]::new()
+                    $timer=if ($preciseTiming) { [Diagnostics.Stopwatch]::new() } else { $null }
                     $at=$clock.ElapsedMilliseconds
-                    $task=$client.SendPingAsync($s.Address,$TimeoutMs)
+                    $task=if ($preciseTiming) {
+                        [PingUtil.EndpointClock]::SendAsync($client,$s.Address,$TimeoutMs,$timer)
+                    } else {
+                        $client.SendPingAsync($s.Address,$TimeoutMs)
+                    }
                     $s.Sent++
-                    $s.Pending.Enqueue(@{At=$at; Client=$client; Task=$task})
+                    $s.Pending.Enqueue(@{At=$at; Client=$client; Task=$task; Timer=$timer})
                 } catch {
                     if ($client) { $client.Dispose() }
                     Set-ProbeException $s $clock.ElapsedMilliseconds $_.Exception
@@ -600,6 +640,7 @@ try {
                 $timing=if ($width -lt 88) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
                 $heading="PING UTIL  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
                 if ($width -lt 80) { $heading="PING UTIL "+$heading.Substring($heading.Length-8) }
+                if (!$preciseTiming) { $heading+=" [integer RTT]" }
                 $frame=Get-Dashboard $now
                 if ($vt) { [Console]::Write("${esc}[H${esc}[J") } elseif ($screen) { [Console]::Clear() }
                 [Console]::WriteLine("$heading  ${keys}[p] pause [q] quit`n$frame")

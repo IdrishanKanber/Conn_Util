@@ -36,6 +36,10 @@ In Windows PowerShell 5.1 or PowerShell 7, run the same script from the project 
 
 The script uses the built-in .NET Ping class. PowerShell 7 has been tested on Linux. Native Windows validation is still pending. Use a virtual terminal for color and Unicode bars. Older consoles can fall back to plain text and ASCII bars. The script restores the console encoding on exit if it changed it.
 
+For each probe a high-resolution stopwatch starts immediately before `SendPingAsync` and stops in the .NET completion handler. This includes local scheduling and .NET processing. Display refresh and waiting for earlier probes do not extend a completed measurement. The timeout, jitter and other statistics use the unrounded value. The display rounds milliseconds to two decimal places.
+
+PowerShell loads a small embedded C# helper using the built-in `Add-Type` command. No administrator privileges, separate build step or installed module are required. If the helper or high-resolution clock is unavailable, the script warns and displays `[integer RTT]` while using the original whole-millisecond .NET measurement. Network and script execution policies still apply.
+
 PowerShell checks unfinished probes against their own deadlines in send order. When exiting, the summary includes completed probes and expired timeouts. Unfinished probes still within their deadlines are excluded. Local exceptions and resource errors do not count as packet loss. A temporary error shows `WARN` and retries on the first scheduled send at least one second later. A permanent error such as denied access shows `ERROR` and stops new probes for that host.
 
 ## Select hosts
@@ -140,4 +144,4 @@ mtr -n -r -c 10 -i 1 -Z 1 127.0.0.1
 pwsh -NoProfile -File ./ping-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1
 ```
 
-Compare loss and minimum, average and maximum RTT against the destination row of mtr and the ping summary. Each program sends its own probes. PowerShell reports whole milliseconds, so a sub-millisecond reply may display as 0.00 ms. The jitter column measures successive RTT differences and is not equivalent to ping mdev or mtr StDev. Loopback tests do not simulate network congestion or outages.
+Compare loss and minimum, average and maximum RTT against the destination row of mtr and the ping summary. Each program sends its own probes. PowerShell measures elapsed time on the endpoint. Its readings include local processing overhead and can exceed the RTT reported by the system ping command. The jitter column measures successive RTT differences and is not equivalent to ping mdev or mtr StDev. Loopback tests do not simulate network congestion or outages.
