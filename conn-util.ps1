@@ -13,7 +13,7 @@ param(
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
-$release='v0.9.0'
+$release='v0.9.1'
 if ($Version) { "conn-util $release"; return }
 
 function Get-AddressKey([string]$Text) {
@@ -166,7 +166,19 @@ class PingWindow {
 
 # Keep the source ASCII so Windows PowerShell can load it on any code page.
 $esc=[char]27
-$glyphs=' '+(-join [char[]](0x2581..0x2588))
+function Get-ChartGlyphs([Text.Encoding]$encoding) {
+    # Legacy console writers can encode the full block but replace its tips with '?'.
+    $levels=' '+(-join [char[]](0x2581..0x2588))
+    $solid=' '+([string][char]0x2588)*8
+    foreach ($candidate in $levels,$solid) {
+        if ($candidate -eq $levels -and $env:CONN_UTIL_SOLID -eq '1') { continue }
+        try {
+            if ($encoding.GetString($encoding.GetBytes($candidate)) -ceq $candidate) { return $candidate }
+        } catch [Text.EncoderFallbackException] { continue }
+    }
+    return ' ########'
+}
+$glyphs=Get-ChartGlyphs ([Console]::Out.Encoding)
 
 function Format-Cell($w,$metric,$now) {
     if ($now -lt $w.Span) { return '     ...' }
@@ -526,7 +538,6 @@ $states=@(foreach ($target in $Targets) {
 $screen=![Console]::IsOutputRedirected -and $Host.Name -eq 'ConsoleHost'
 $vt=$screen -and $Host.UI.SupportsVirtualTerminal
 $colors=$vt -and !$env:NO_COLOR
-$priorEncoding=$null
 $width=if ($screen) { [Console]::WindowWidth } else {100}
 # Session clock for scheduling and deadlines only. RTT comes from PingReply.
 $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -536,13 +547,6 @@ $interactive=![Console]::IsInputRedirected
 if ($interactive) { $priorCtrlC=[Console]::TreatControlCAsInput }
 $frame=$heading=''
 try {
-    if ($screen -and [Console]::OutputEncoding.CodePage -notin 65001,1200,1201) {
-        if ($vt) {
-            $priorEncoding=[Console]::OutputEncoding
-            try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) }
-            catch { $priorEncoding=$null; $glyphs=' ########' }
-        } else { $glyphs=' ########' }
-    }
     if ($interactive) { [Console]::TreatControlCAsInput=$true }
     if ($vt) { [Console]::Write("${esc}[?1049h${esc}[?25l") }
     while ($true) {
@@ -615,7 +619,6 @@ try {
 } finally {
     if ($vt) { [Console]::Write("${esc}[0m${esc}[?25h${esc}[?1049l") }
     if ($interactive) { [Console]::TreatControlCAsInput=$priorCtrlC }
-    if ($priorEncoding) { [Console]::OutputEncoding=$priorEncoding }
     $now=$clock.ElapsedMilliseconds
     foreach ($s in $states) { Receive-Probes $s $now -Final }
     $duration='{0:00}:{1:00}:{2:00}' -f [Math]::Floor($now/3600000),[Math]::Floor($now/60000%60),[Math]::Floor($now/1000%60)

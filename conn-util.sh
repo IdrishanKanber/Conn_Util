@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bash 3.2+, awk and native ping. All durations on the command line are ms.
 set -u
-release=v0.9.0
+release=v0.9.1
 if [[ ${1:-} == --version ]]; then
     echo "conn-util $release"
     exit 0

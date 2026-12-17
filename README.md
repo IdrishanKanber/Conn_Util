@@ -1,6 +1,6 @@
 # Conn Util
 
-Current version **v0.9.0**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
+Current version **v0.9.1**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
 
 Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. No measurement history is saved between runs.
 
@@ -36,7 +36,7 @@ In Windows PowerShell 5.1 or PowerShell 7, run the same script from the project 
 .\conn-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1 ::1
 ```
 
-The script uses the built-in .NET Ping class. PowerShell 7 has been tested on Linux. Native Windows validation is still pending. Use a virtual terminal for color and Unicode bars. Older consoles can fall back to plain text and ASCII bars. The script restores the console encoding on exit if it changed it.
+The script uses the built-in .NET Ping class. PowerShell 7 has been tested on Linux. Windows PowerShell 5.1 was tested on Windows before the v0.9.1 chart update. Use a virtual terminal for color and Unicode bars. If the output encoding cannot represent partial blocks, the chart uses solid blocks or ASCII. If the terminal font still shows question marks, run `$env:CONN_UTIL_SOLID = '1'` before launching the script to use whole rows. Run `Remove-Item Env:CONN_UTIL_SOLID` to restore automatic selection. The script leaves the console encoding unchanged.
 
 PowerShell uses the whole-millisecond RTT from .NET `PingReply.RoundtripTime`. A successful reply can show 0 ms. Last, peak, minimum, maximum, P95 and P99 are whole milliseconds. Average and jitter retain two decimal places because they combine multiple samples. No embedded C# or separate timer is used to measure RTT.
 
