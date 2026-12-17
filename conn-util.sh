@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Bash 3.2+, awk and native ping. All durations on the command line are ms.
 set -u
+release=v0.9.0
+if [[ ${1:-} == --version ]]; then
+    echo "conn-util $release"
+    exit 0
+fi
 export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
 usage() {
+    echo "conn-util $release  (--version)"
     echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [-r results.txt] [IP | IPv4-CIDR | IPv4-range ...]"
     echo "-m limits the number of monitored hosts (default: unlimited). -l previews the selection without pinging."
 }
@@ -70,7 +76,7 @@ address_key() {
 
 # Bash 3.2 has no associative arrays. Only canonical numeric/hex keys
 # reach these variable names. A per-process prefix avoids inherited flags.
-mark="ping_util_$$_"
+mark="conn_util_$$_"
 declare -a lower=() upper=() selected=()
 if [[ $file && ( ! -f $file || ! -r $file ) ]]; then fail "Cannot read inventory: $file"; fi
 for selector; do
@@ -209,7 +215,7 @@ tty=0
 [[ -t 1 && ${TERM:-dumb} != dumb ]] && tty=1
 width=100
 pids=()
-work=$(mktemp -d "${TMPDIR:-/tmp}/ping-util.XXXXXXXX") || fail 'Cannot create temporary directory'
+work=$(mktemp -d "${TMPDIR:-/tmp}/conn-util.XXXXXXXX") || fail 'Cannot create temporary directory'
 mkfifo "$work/events" || { rmdir "$work"; fail 'Cannot create event pipe'; }
 cleanup() {
     trap - EXIT
@@ -234,7 +240,7 @@ cleanup() {
 # One event stream keeps all hosts on the same refresh clock.
 # Bash 3 cannot wait for a process substitution. Use a waitable background job.
 # Keep the output terminal on fd 4 since awk reads events from a pipe.
-(trap '' INT; exec awk $awk_flags -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
+(trap '' INT; exec awk $awk_flags -v release="$release" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
@@ -545,8 +551,8 @@ function pad(line,w,    plainText) {
     return line sprintf("%*s",w-length(plainText),"")
 }
 function draw(    across,bands,capacity,pages,start,room,tile,i,j,h,b,c,band,tally,state,visible,columns) {
-    heading=sprintf("%sPING UTIL%s  %gms / %gms  %02d:%02d:%02d",cyan,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
-    if(width<70) heading="PING UTIL"
+    heading=sprintf("%sCONN UTIL %s%s  %gms / %gms  %02d:%02d:%02d",cyan,release,reset,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60)
+    if(width<84) heading="CONN UTIL " release
     locked=hosts>12 || width<80 || rows<20
     mode=locked?"c":preferred
     if(mode=="c") { compactView(); return }
@@ -661,7 +667,7 @@ $1=="q" {
     page=0
     compactView(1)
     if(tty) printf "\033[0m\033[?25h\033[?1049l"
-    printf "PING UTIL  %gms / %gms  %02d:%02d:%02d\n%s",interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60,frame
+    printf "CONN UTIL %s  %gms / %gms  %02d:%02d:%02d\n%s",release,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60,frame
     fflush()
     next
 }

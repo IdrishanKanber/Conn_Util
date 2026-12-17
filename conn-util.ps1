@@ -1,7 +1,8 @@
-# Windows PowerShell 5.1 / PowerShell 7+. Example: ./ping-util.ps1 -i 100 -t 1000 127.0.0.1 ::1
+# Windows PowerShell 5.1 / PowerShell 7+. Example: ./conn-util.ps1 -i 100 -t 1000 127.0.0.1 ::1
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
+    [switch]$Version,
     [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=1000,
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
     [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
@@ -12,6 +13,8 @@ param(
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
+$release='v0.9.0'
+if ($Version) { "conn-util $release"; return }
 
 function Get-AddressKey([string]$Text) {
     $ip=$null
@@ -598,9 +601,9 @@ try {
                 $locked=$states.Count -gt 12 -or $width -lt 80 -or $rows -lt 20
                 $mode=if ($locked) {'C'} else {$preferred}
                 $keys=if ($locked) {''} elseif ($mode -eq 'C') {'[c] dashboard '} else {'[c] compact '}
-                $timing=if ($width -lt 88) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
-                $heading="PING UTIL  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
-                if ($width -lt 80) { $heading="PING UTIL "+$heading.Substring($heading.Length-8) }
+                $timing=if ($width -lt 100) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
+                $heading="CONN UTIL $release  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
+                if ($width -lt 86) { $heading="CONN UTIL $release "+$heading.Substring($heading.Length-8) }
                 $frame=Get-Dashboard $now
                 if ($vt) { [Console]::Write("${esc}[H${esc}[J") } elseif ($screen) { [Console]::Clear() }
                 [Console]::WriteLine("$heading  ${keys}[p] pause [q] quit`n$frame")
@@ -616,6 +619,6 @@ try {
     $now=$clock.ElapsedMilliseconds
     foreach ($s in $states) { Receive-Probes $s $now -Final }
     $duration='{0:00}:{1:00}:{2:00}' -f [Math]::Floor($now/3600000),[Math]::Floor($now/60000%60),[Math]::Floor($now/1000%60)
-    [Console]::WriteLine("PING UTIL  ${IntervalMs}ms / ${TimeoutMs}ms  $duration")
+    [Console]::WriteLine("CONN UTIL $release  ${IntervalMs}ms / ${TimeoutMs}ms  $duration")
     [Console]::WriteLine((Get-Compact $now -Final) -join "`n")
 }

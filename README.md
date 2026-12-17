@@ -1,4 +1,6 @@
-# Ping Util
+# Conn Util
+
+Current version **v0.9.0**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
 
 Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. No measurement history is saved between runs.
 
@@ -17,13 +19,13 @@ Linux loopback tests with Bash 3.2 and 5 covered IPv4 and IPv6 with iputils. Bot
 On macOS you can select the system Bash explicitly.
 
 ```bash
-/bin/bash ./ping-util.sh 127.0.0.1 ::1
+/bin/bash ./conn-util.sh 127.0.0.1 ::1
 ```
 
 On FreeBSD install Bash if needed and keep the interval at least as long as the timeout. The following command also works on Linux and macOS.
 
 ```bash
-./ping-util.sh -i 1000 -t 1000 127.0.0.1 ::1
+./conn-util.sh -i 1000 -t 1000 127.0.0.1 ::1
 ```
 
 ## Run the PowerShell version
@@ -31,7 +33,7 @@ On FreeBSD install Bash if needed and keep the interval at least as long as the 
 In Windows PowerShell 5.1 or PowerShell 7, run the same script from the project directory.
 
 ```powershell
-.\ping-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1 ::1
+.\conn-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1 ::1
 ```
 
 The script uses the built-in .NET Ping class. PowerShell 7 has been tested on Linux. Native Windows validation is still pending. Use a virtual terminal for color and Unicode bars. Older consoles can fall back to plain text and ASCII bars. The script restores the console encoding on exit if it changed it.
@@ -46,7 +48,7 @@ Pass individual IP addresses, IPv4 CIDRs, or IPv4 ranges directly to monitor all
 
 ### Saved results
 
-Use `./ping-util.sh -r results.txt` or `./ping-util.ps1 -Results results.txt` to import saved text lines such as `[+] Aktif: 192.168.1.10` and `[-] DOWN: 192.168.1.24`. The labels UP and Pasif also work. Add `-l` to preview addresses. Combine with `-f hosts.txt` to include known addresses absent from the report. Filters apply to the combined list.
+Use `./conn-util.sh -r results.txt` or `./conn-util.ps1 -Results results.txt` to import saved text lines such as `[+] Aktif: 192.168.1.10` and `[-] DOWN: 192.168.1.24`. The labels UP and Pasif also work. Add `-l` to preview addresses. Combine with `-f hosts.txt` to include known addresses absent from the report. Filters apply to the combined list.
 
 Status comes from new measurements. Missing addresses in a positive-only report have unknown status. After five consecutive misses, the graph view replaces that host’s chart with a DOWN row and a miss count. Monitoring continues and five consecutive successful replies restore the chart. In compact mode press **f** twice from ALL to show only DOWN hosts.
 
@@ -66,11 +68,11 @@ Example `hosts.txt`
 Preview a selection without sending pings. Both commands below print only the first two entries.
 
 ```bash
-./ping-util.sh -l -f hosts.txt 192.168.1.10-50
+./conn-util.sh -l -f hosts.txt 192.168.1.10-50
 ```
 
 ```powershell
-./ping-util.ps1 -ListOnly -Inventory hosts.txt 192.168.1.10-50
+./conn-util.ps1 -ListOnly -Inventory hosts.txt 192.168.1.10-50
 ```
 
 Omit the preview switch to monitor. With an inventory, all selectors match only entries in the file. A selector never generates additional targets. Omit selectors to use the entire file. Multiple selectors are combined, keeping the first occurrence of each matching address in file order.
@@ -85,11 +87,11 @@ Omit the preview switch to monitor. With an inventory, all selectors match only 
 ## Run
 
 ```bash
-./ping-util.sh -i 100 -t 1000 -f hosts.txt 192.168.1.0/24
+./conn-util.sh -i 100 -t 1000 -f hosts.txt 192.168.1.0/24
 ```
 
 ```powershell
-./ping-util.ps1 -IntervalMs 100 -TimeoutMs 1000 -Inventory hosts.txt 192.168.1.0/24
+./conn-util.ps1 -IntervalMs 100 -TimeoutMs 1000 -Inventory hosts.txt 192.168.1.0/24
 ```
 
 Put options before addresses. The interval and timeout both default to 1,000 ms on all platforms. The examples above explicitly select a 100 ms interval. Probes can overlap on Linux, macOS and PowerShell when the interval is shorter than the timeout. Monitoring has no host limit by default (`0`). Use `-m` in Bash or `-MaxHosts` in PowerShell to enforce a cap. Preview is exempt.
@@ -133,13 +135,13 @@ The counters next to the graph cover the session for that address.
 
 ## Compare with ping and mtr
 
-For a local Linux baseline, run these commands in separate terminals. The iputils `-W 1` timeout is in seconds. The BSD commands used by the script take milliseconds. Stop Ping Util with **q** when the Session row reaches 10 completed probes. Pause first if you want to inspect that row. The exit summary shows the latest state, last RTT and session loss.
+For a local Linux baseline, run these commands in separate terminals. The iputils `-W 1` timeout is in seconds. The BSD commands used by the script take milliseconds. Stop Conn Util with **q** when the Session row reaches 10 completed probes. Pause first if you want to inspect that row. The exit summary shows the latest state, last RTT and session loss.
 
 ```bash
 ping -n -c 10 -i 1 -W 1 127.0.0.1
 mtr -n -r -c 10 -i 1 -Z 1 127.0.0.1
-./ping-util.sh -i 1000 -t 1000 127.0.0.1
-pwsh -NoProfile -File ./ping-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1
+./conn-util.sh -i 1000 -t 1000 127.0.0.1
+pwsh -NoProfile -File ./conn-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1
 ```
 
 Compare loss and minimum, average and maximum RTT against the destination row of mtr and the ping summary. Each program sends its own probes. PowerShell reports whole milliseconds, so a sub-millisecond reply may display as 0 ms. The jitter column measures successive RTT differences and is not equivalent to ping mdev or mtr StDev. Loopback tests do not simulate network congestion or outages.
