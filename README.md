@@ -1,6 +1,6 @@
 # Ping Util
 
-Monitor IP addresses in a terminal with Bash 3.2 or later, or PowerShell 7. No measurement history is saved between runs.
+Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. No measurement history is saved between runs.
 
 ## Run the Bash version
 
@@ -25,6 +25,18 @@ On FreeBSD install Bash if needed and keep the interval at least as long as the 
 ```bash
 ./ping-util.sh -i 1000 -t 1000 127.0.0.1 ::1
 ```
+
+## Run the PowerShell version
+
+In Windows PowerShell 5.1 or PowerShell 7, run the same script from the project directory.
+
+```powershell
+.\ping-util.ps1 -IntervalMs 1000 -TimeoutMs 1000 127.0.0.1 ::1
+```
+
+The script uses the built-in .NET Ping class. PowerShell 7 has been tested on Linux. Native Windows validation is still pending. Use a virtual terminal for color and Unicode bars. Older consoles can fall back to plain text and ASCII bars. The script restores the console encoding on exit if it changed it.
+
+PowerShell checks unfinished probes against their own deadlines in send order. When exiting, the summary includes completed probes and expired timeouts. Unfinished probes still within their deadlines are excluded. Local exceptions and resource errors do not count as packet loss. A temporary error shows `WARN` and retries on the first scheduled send at least one second later. A permanent error such as denied access shows `ERROR` and stops new probes for that host.
 
 ## Select hosts
 
@@ -92,7 +104,7 @@ Put options before addresses. The interval and timeout both default to 1,000 ms 
 
 When Bash sees a gap between two sequence numbers, it estimates each missing probe’s send time from the next probe and the configured interval. A missing probe counts as lost once its timeout expires. A reply that arrives before the deadline fills the gap. These inferred losses count toward the five consecutive misses required for DOWN. Missing output from the ping process can therefore inflate the reported loss.
 
-`WARN` indicates unrecognized or stalled ping output. Silence without a later sequence number or a pending probe cannot establish how many packets were sent. `ERROR` indicates a local failure or a stopped worker.
+In Bash, `WARN` indicates unrecognized or stalled ping output. Silence without a later sequence number or a pending probe cannot establish how many packets were sent. `ERROR` indicates a local failure or a stopped worker.
 
 Each host has an independent RTT scale in milliseconds. The newest data is at the right. A column shows the highest successful RTT in its time interval. Bar height follows the visible peak. Colors use fixed RTT thresholds. Replies below 30 ms stay green. Taller bars turn yellow at 30 ms, orange at 80 ms and red at 150 ms. A missed probe takes priority and fills the entire column in solid red. Panel dimensions adapt to terminal size and the number of hosts on the current page. The time axis always spans the selected window, including at startup. Unmeasured time stays blank on the left. Adjacent bars have equal widths and no separators. When each probe has its own slot, the chart rounds relative send times to the nearest probe interval to avoid gaps from small timing variations. Set NO_COLOR=1 to disable colors. Blank intervals have no completed samples. Peak refers to successful replies in the selected chart window.
 
