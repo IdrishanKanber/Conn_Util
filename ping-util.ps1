@@ -177,9 +177,9 @@ function Format-Cell($w,$metric,$now) {
         $text='{0,8:F2}' -f $v
         $color=Get-Shade $v
     } elseif ($metric -in 'P95 ms','P99 ms' -and $w.Good) {
-        $text='{0,8:F2}' -f $w.Percentile([int]$metric.Substring(1,2))
+        $text='{0,8:F0}' -f $w.Percentile([int]$metric.Substring(1,2))
     } elseif ($metric -in 'MIN','MAX' -and $w.Good) {
-        $text='{0,8:F2}' -f $(if ($metric -eq 'MIN') { $w.Percentile(0) } else { $w.Percentile(100) })
+        $text='{0,8:F0}' -f $(if ($metric -eq 'MIN') { $w.Percentile(0) } else { $w.Percentile(100) })
     } elseif ($metric -eq 'JITTER ms' -and $w.Good -ge 2) {
         $text='{0,8:F2}' -f ($w.Variation/($w.Good-1))
     } else { return '       -' }
@@ -194,7 +194,7 @@ function Get-State($s) {
 }
 function Get-Age($s,$now) {
     if ($s.Seen -lt 0) { return 'Never' }
-    '{0:F2}s' -f ([Math]::Max(0.0,[double]($now-$s.Seen))/1000)
+    '{0:F2}s' -f ([Math]::Max([long]0,($now-$s.Seen))/1000)
 }
 function Get-Compact([long]$now,[switch]$Final) {
     $tally=@{UP=0; DOWN=0; WAIT=0; ISSUE=0}
@@ -227,7 +227,7 @@ function Get-Compact([long]$now,[switch]$Final) {
             if ($index -ge $visible.Count) { break }
             $s=$visible[$index]
             $state=$s.State
-            $lat=if ($state -eq 'UP') {'{0,8:F2}' -f $s.Last} else {'       -'}
+            $lat=if ($state -eq 'UP') {'{0,8:F0}' -f $s.Last} else {'       -'}
             $status=$state.PadRight(5)
             if ($colors) {
                 $color=switch ($state) { 'UP' {92} 'WAIT' {96} 'LOSS' {93} 'WARN' {93} default {91} }
@@ -245,7 +245,7 @@ function Get-Compact([long]$now,[switch]$Final) {
         $entries -join '  '
     }
 }
-function Add-Probe($s,[long]$at,[double]$ms) {
+function Add-Probe($s,[long]$at,[long]$ms) {
     $v=-1
     if ($ms -ge 0 -and $ms -lt $TimeoutMs) {
         $v=$ms
@@ -256,7 +256,7 @@ function Add-Probe($s,[long]$at,[double]$ms) {
             $s.Recovery=0
             $duration=$s.Seen-$s.OutageStart
             $s.Down+=$duration
-            $s.Longest=[Math]::Max([double]$s.Longest,[double]$duration)
+            $s.Longest=[Math]::Max([long]$s.Longest,$duration)
         }
         $s.Run=0
     } else {
@@ -292,8 +292,7 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
     # Keep send order. At exit skip unfinished probes without hiding later results.
     while ($s.Pending.Count) {
         $p=$s.Pending.Peek()
-        $expired=if ($p.Timer) { $p.Timer.ElapsedMilliseconds -ge $TimeoutMs }
-            else { ($now-$p.At) -ge $TimeoutMs }
+        $expired=($now-$p.At) -ge $TimeoutMs
         if (!$Final -and !$expired -and !$p.Task.IsCompleted) { break }
         $null=$s.Pending.Dequeue()
         try {
@@ -309,9 +308,7 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
                     Set-ProbeError $s $now $status -Permanent:$permanent
                     continue
                 }
-                $ms=if ($status -ne 'Success') { -1 }
-                    elseif ($p.Timer) { $p.Timer.ElapsedTicks * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
-                    else { $reply.RoundtripTime }
+                $ms=if ($status -eq 'Success') { $reply.RoundtripTime } else { -1 }
             }
             # An older outstanding request cannot clear a more recent send error.
             if (!$s.Fatal -and $p.At -ge $s.RetryAt) {
@@ -349,7 +346,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
     $down=$s.Down+$live
     $avail=if ($now -and $session.Total -and !$s.Error) { '{0:F2}%' -f (100*(1-$down/$now)) } else { '-' }
     $seen=Get-Age $s $now
-    $last=if ($s.State -eq 'UP') { '{0:F2}ms' -f $s.Last } else { '-' }
+    $last=if ($s.State -eq 'UP') { '{0:F0}ms' -f $s.Last } else { '-' }
     $state=$s.State
     if ($colors) {
         $color=switch ($state) { 'UP' {92} 'WAIT' {96} 'LOSS' {93} 'WARN' {93} default {91} }
@@ -370,7 +367,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         Format-Counter Availability $avail $sw
         Format-Counter Outages $s.Outages $sw
         Format-Counter Down ('{0:F2}s' -f ($down/1000)) $sw
-        Format-Counter Longest ('{0:F2}s' -f ([Math]::Max([double]$s.Longest,[double]$live)/1000)) $sw
+        Format-Counter Longest ('{0:F2}s' -f ([Math]::Max([long]$s.Longest,[long]$live)/1000)) $sw
         Format-Counter 'Last seen' $seen $sw
     )
     if ($height -ge 20) {
@@ -389,7 +386,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         $info[1]=$s.Error.Substring(0,[Math]::Min($left,$s.Error.Length))
     } elseif ($s.Offline) {
         $info[1]='Connection lost   {0:F2}s' -f ($live/1000)
-        $previous=if ($session.Good) { '{0:F2} ms' -f $session.Previous } else { '-' }
+        $previous=if ($session.Good) { '{0:F0} ms' -f $session.Previous } else { '-' }
         $info[2]="Last successful RTT   $previous"
         $info[3]="Consecutive loss   $($s.Run)"
         $info[4]="Last seen   $seen"
@@ -419,7 +416,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
             if ($v -lt 0 -or ($bins[$x] -ne -1 -and $bins[$x] -lt $v)) { $bins[$x]=$v }
         }
         $scale=if ($top -gt 0) { $top*1.1 } else { 1 }
-        $peak=if ($top -ge 0) { '{0:F2} ms' -f $top } else { '-' }
+        $peak=if ($top -ge 0) { '{0:F0} ms' -f $top } else { '-' }
         $info[0]="RTT $($labels[$rangeId])   Peak $peak"
         $info[$height-1]=$inset+'         -'+$axis.PadRight($cols-4)+'now'
         $bars=$height-2
@@ -523,43 +520,12 @@ $states=@(foreach ($target in $Targets) {
         Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''; Fatal=$false; RetryAt=0
     }
 })
-# A PowerShell script block cannot run on an arbitrary completion thread.
-# Stop the clock in .NET, before the UI or the ordered queue observes the task.
-$preciseTiming=[Diagnostics.Stopwatch]::IsHighResolution
-if ($preciseTiming -and !('PingUtil.EndpointClock' -as [type])) {
-    try {
-        Add-Type -ErrorAction Stop -TypeDefinition @'
-using System.Diagnostics;
-using System.Net;
-using System.Net.NetworkInformation;
-using System.Threading.Tasks;
-
-namespace PingUtil {
-    public static class EndpointClock {
-        public static async Task<PingReply> SendAsync(Ping client, IPAddress address,
-                                                      int timeout, Stopwatch timer) {
-            timer.Start();
-            try {
-                return await client.SendPingAsync(address, timeout).ConfigureAwait(false);
-            } finally {
-                timer.Stop();
-            }
-        }
-    }
-}
-'@
-    } catch {
-        $preciseTiming=$false
-    }
-}
-if (!$preciseTiming) {
-    Write-Warning 'High-resolution timing unavailable. Using whole-millisecond .NET RTT.'
-}
 $screen=![Console]::IsOutputRedirected -and $Host.Name -eq 'ConsoleHost'
 $vt=$screen -and $Host.UI.SupportsVirtualTerminal
 $colors=$vt -and !$env:NO_COLOR
 $priorEncoding=$null
 $width=if ($screen) { [Console]::WindowWidth } else {100}
+# Session clock for scheduling and deadlines only. RTT comes from PingReply.
 $clock=[Diagnostics.Stopwatch]::StartNew()
 $sendAt=$refreshAt=0
 $paused=$false
@@ -612,15 +578,10 @@ try {
                 $client=$null
                 try {
                     $client=[Net.NetworkInformation.Ping]::new()
-                    $timer=if ($preciseTiming) { [Diagnostics.Stopwatch]::new() } else { $null }
                     $at=$clock.ElapsedMilliseconds
-                    $task=if ($preciseTiming) {
-                        [PingUtil.EndpointClock]::SendAsync($client,$s.Address,$TimeoutMs,$timer)
-                    } else {
-                        $client.SendPingAsync($s.Address,$TimeoutMs)
-                    }
+                    $task=$client.SendPingAsync($s.Address,$TimeoutMs)
                     $s.Sent++
-                    $s.Pending.Enqueue(@{At=$at; Client=$client; Task=$task; Timer=$timer})
+                    $s.Pending.Enqueue(@{At=$at; Client=$client; Task=$task})
                 } catch {
                     if ($client) { $client.Dispose() }
                     Set-ProbeException $s $clock.ElapsedMilliseconds $_.Exception
@@ -640,7 +601,6 @@ try {
                 $timing=if ($width -lt 88) { "${IntervalMs}ms / ${TimeoutMs}ms" } else { "${IntervalMs}ms interval  ${TimeoutMs}ms timeout" }
                 $heading="PING UTIL  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
                 if ($width -lt 80) { $heading="PING UTIL "+$heading.Substring($heading.Length-8) }
-                if (!$preciseTiming) { $heading+=" [integer RTT]" }
                 $frame=Get-Dashboard $now
                 if ($vt) { [Console]::Write("${esc}[H${esc}[J") } elseif ($screen) { [Console]::Clear() }
                 [Console]::WriteLine("$heading  ${keys}[p] pause [q] quit`n$frame")
