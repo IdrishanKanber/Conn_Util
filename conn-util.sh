@@ -630,7 +630,7 @@ function counter(label,value,w,tone) {
     return (tone? tone label reset:label) bold sprintf("%*s",w-length(label),value) reset
 }
 # Chart columns represent equal periods. Any loss takes precedence over the highest RTT.
-function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,state,color,side,sw,left,cols,top,i,x,v,bins,scale,r,line,u,seen,bar,info,step,slots,ticks,axis,fill,pitch,inset,anchor,offset,blank,shadeCode,units) {
+function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,state,color,side,sw,left,cols,top,i,x,v,bins,scale,r,line,u,seen,bar,info,step,slots,ticks,axis,fill,pitch,inset,anchor,offset,blank,shadeCode,units,active) {
     margin=(room>=21)
     height=room-7-margin
     sw=int(w/5)
@@ -711,19 +711,25 @@ function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,sta
             tint=barTint(scale*(r-1)/(height-2))
             line=inset ((r==height-2 || r%ticks==0)?sprintf("%7.2f |",scale*r/(height-2)):"        |")
             for(x=slots-1;x>=0;x--) {
-                if(!(x in bins)) { line=line blank; continue }
-                v=bins[x]
-                u=v<0?8:units[x]-(r-1)*8
-                if(r==1 && u<1) u=1
                 fill=blank
-                if(u>0) {
-                    bar=v<0?"█":glyph[u>8?8:u]
-                    shadeCode=v<0?gradient[9]:u<=8?barTint(v):tint
-                    gsub(/ /,bar,fill)
-                    fill=shadeCode fill reset
+                shadeCode=""
+                if(x in bins) {
+                    v=bins[x]
+                    u=v<0?8:units[x]-(r-1)*8
+                    if(r==1 && u<1) u=1
+                    if(u>0) {
+                        bar=v<0?"█":glyph[u>8?8:u]
+                        shadeCode=v<0?gradient[9]:u<=8?barTint(v):tint
+                        gsub(/ /,bar,fill)
+                    }
+                }
+                if(shadeCode!=active) {
+                    line=line (active!=""?reset:"") shadeCode
+                    active=shadeCode
                 }
                 line=line fill
             }
+            if(active!="") { line=line reset; active="" }
             info[height-r]=line
         }
         info[height]=inset sprintf("         -%-*snow",cols-4,axis)

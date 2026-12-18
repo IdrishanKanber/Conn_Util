@@ -619,7 +619,11 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         $units=[int[]]::new($slots)
         for ($x=0;$x -lt $slots;$x++) {
             $v=$bins[$x]
-            if ($v -ge 0) { $units[$x]=[Math]::Floor($v/$scale*$bars*8+0.5) }
+            # Empty slots stay at zero. A reply always occupies at least one eighth.
+            if ($v -ge 0) {
+                $units[$x]=[Math]::Floor($v/$scale*$bars*8+0.5)
+                if (!$units[$x]) { $units[$x]=1 }
+            } elseif ($v -eq -1) { $units[$x]=$bars*8 }
         }
         $blocks=[string[]]::new(9)
         for ($i=1;$i -le 8;$i++) { $blocks[$i]=([string]$glyphs[$i]) * $pitch }
@@ -628,18 +632,28 @@ function Get-Panel($s,$tile,$room,[long]$now) {
             $tint=Get-BarTint ($scale*($r-1)/$bars)
             $line=if ($r -eq $bars -or $r%$ticks -eq 0) { '{0,7:F2} |' -f ($scale*$r/$bars) } else { '        |' }
             $line=$inset+$line
+            $active=0
+            $base=($r-1)*8
             for ($x=$slots-1;$x -ge 0;$x--) {
-                $v=$bins[$x]
-                if ($v -eq -2) { $line+=$blank; continue }
-                $u=if ($v -lt 0) { 8 } else { $units[$x]-($r-1)*8 }
-                if ($r -eq 1 -and $u -lt 1) { $u=1 }
-                if ($u -le 0) { $line+=$blank; continue }
-                $block=$blocks[[Math]::Min(8,[int]$u)]
+                $u=$units[$x]-$base
+                if ($u -le 0) {
+                    if ($active) { $line+="${esc}[0m"; $active=0 }
+                    $line+=$blank
+                    continue
+                }
                 if ($colors) {
-                    $color=if ($v -lt 0) { 196 } elseif ($u -le 8) { Get-BarTint $v } else { $tint }
-                    $line+="${esc}[38;5;${color}m$block${esc}[0m"
-                } else { $line+=$block }
+                    $color=$tint
+                    if ($bins[$x] -lt 0) { $color=196 }
+                    elseif ($u -le 8) { $color=Get-BarTint $bins[$x] }
+                    if ($color -ne $active) {
+                        if ($active) { $line+="${esc}[0m" }
+                        $line+="${esc}[38;5;${color}m"
+                        $active=$color
+                    }
+                }
+                $line+=$blocks[[Math]::Min(8,[int]$u)]
             }
+            if ($active) { $line+="${esc}[0m" }
             $info[$height-1-$r]=$line
         }
     }
