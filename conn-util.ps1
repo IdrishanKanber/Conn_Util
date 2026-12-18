@@ -525,8 +525,8 @@ function Get-BarTint($ms) {
 function Format-Counter([string]$label,[string]$value,[int]$size,[int]$tone=0) {
     $value=$value.PadLeft($size-$label.Length)
     if ($colors -and $tone) { $label="${esc}[38;5;$($tone)m$label${esc}[0m" }
-    if ($colors) { return "$label${esc}[1m$value${esc}[0m" }
-    return $label+$value
+    if ($colors) { return "$label${segmentBreak}${esc}[1m$value${esc}[0m" }
+    return $label+$segmentBreak+$value
 }
 function Get-Panel($s,$tile,$room,[long]$now) {
     $margin=$room -ge 21
@@ -657,7 +657,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
             $info[$height-1-$r]=$line
         }
     }
-    for ($i=0;$i -lt $height;$i++) { (Format-Width "$($info[$i])" $left)+"   $($side[$i])" }
+    for ($i=0;$i -lt $height;$i++) { (Format-Width "$($info[$i])" $left)+"${segmentBreak}   $($side[$i])" }
     if ($margin) { '' }
     $header='Window ','   Probes','   Lost','    Loss','     Min','     Avg','     Max','  Jitter','     P95','     P99' -join $sep
     if ($colors) { "${esc}[1m$header${esc}[0m" } else { $header }
@@ -673,7 +673,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
     }
 }
 function Format-Width([string]$text,$size) {
-    $plain=$text -replace '\x1b\[[0-9;]*m',''
+    $plain=$text.Replace([string][char]31,'') -replace '\x1b\[[0-9;]*m',''
     if ($plain.Length -gt $size) { return $plain.Substring(0,$size) }
     $text.PadRight($size+$text.Length-$plain.Length)
 }
@@ -708,7 +708,7 @@ function Get-Dashboard([long]$now) {
                 if ($h -ge $states.Count) { break }
                 $card=@(Get-Panel $states[$h] $tile $room $now)
                 for ($i=0;$i -lt $room;$i++) {
-                    if ($c) { $band[$i]+='  ' }
+                    if ($c) { $band[$i]+="${segmentBreak}  " }
                     $band[$i]+=Format-Width $card[$i] $tile
                 }
             }
@@ -739,7 +739,55 @@ $states=@(foreach ($target in $Targets) {
         Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''; Fatal=$false; RetryAt=0
     }
 })
+function Write-Frame([string]$text) {
+    if (!$screen) { [Console]::WriteLine($text); return }
+    $lines=$text.Split([char]10)
+    $output=[Text.StringBuilder]::new()
+    if ($cache.Width -ne $width -or $cache.Height -ne $rows) {
+        $cache.Clear()
+        $cache.Width=$width
+        $cache.Height=$rows
+        if ($vt) { [void]$output.Append("${esc}[H${esc}[J") } else { [Console]::Clear() }
+    }
+    $limit=[Math]::Min($rows,[Math]::Max($lines.Length,$cache.Lines.Length))
+    for ($i=0;$i -lt $limit;$i++) {
+        $old=if ($i -lt $cache.Lines.Length) { $cache.Lines[$i] } else { '' }
+        $line=if ($i -lt $lines.Length) { $lines[$i] } else { '' }
+        if ([string]::Equals($line,$old)) { continue }
+
+        # Panel boundaries separate fixed-width chart, sidebar and adjacent tiles.
+        $parts=$line.Split([char]31)
+        $before=$old.Split([char]31)
+        $whole=$parts.Length -eq 1 -or $parts.Length -ne $before.Length
+        if ($whole) { $parts=@($parts -join '') }
+        $x=0
+        for ($k=0;$k -lt $parts.Length;$k++) {
+            $part=$parts[$k]
+            $plain=$part -replace '\x1b\[[0-9;]*m',''
+            if ($x+$plain.Length -ge $width) {
+                $part=$plain.Substring(0,[Math]::Max(0,$width-$x-1))
+            }
+            if ($whole -or ![string]::Equals($part,$before[$k])) {
+                if ($vt) {
+                    [void]$output.Append("${esc}[$($i+1);$($x+1)H$part")
+                    if ($whole) { [void]$output.Append("${esc}[K") }
+                } else {
+                    [Console]::SetCursorPosition($x,$i)
+                    if ($whole) { $part=$part.PadRight($width-1) }
+                    [Console]::Write($part)
+                }
+            }
+            $x+=$plain.Length
+            if ($x -ge $width-1) { break }
+        }
+    }
+    if ($output.Length) { [Console]::Write($output.ToString()) }
+    $cache.Lines=$lines
+}
+
 $screen=![Console]::IsOutputRedirected -and $Host.Name -eq 'ConsoleHost'
+$cache=@{}
+$segmentBreak=if ($screen) { [char]31 } else { '' }
 $vt=$screen -and $Host.UI.SupportsVirtualTerminal
 $colors=$vt -and !$env:NO_COLOR
 $width=if ($screen) { [Console]::WindowWidth } else {100}
@@ -780,8 +828,7 @@ try {
             if ($key -eq 'P') {
                 $paused=!$paused
                 if ($paused) {
-                    if ($vt) { [Console]::Write("${esc}[H${esc}[J") } elseif ($screen) { [Console]::Clear() }
-                    [Console]::WriteLine("$heading  PAUSED  [p] resume  [q] quit`n$frame")
+                    Write-Frame "$heading  PAUSED  [p] resume  [q] quit`n$frame"
                 } else { $refreshAt=0 }
             }
             if (!$paused -and !$locked -and $key -eq 'C') {
@@ -832,8 +879,7 @@ try {
                 $heading="CONN UTIL $release  $timing  $('{0:00}:{1:00}:{2:00}' -f [math]::Floor($now/3600000),[math]::Floor($now/60000%60),[math]::Floor($now/1000%60))"
                 if ($width -lt 86) { $heading="CONN UTIL $release "+$heading.Substring($heading.Length-8) }
                 $frame=Get-Dashboard $now
-                if ($vt) { [Console]::Write("${esc}[H${esc}[J") } elseif ($screen) { [Console]::Clear() }
-                [Console]::WriteLine("$heading  ${keys}[p] pause [q] quit`n$frame")
+                Write-Frame "$heading  ${keys}[p] pause [q] quit`n$frame"
             }
             $refreshAt=$now+500
         }
@@ -841,6 +887,7 @@ try {
     }
 } finally {
     if ($vt) { [Console]::Write("${esc}[0m${esc}[?25h${esc}[?1049l") }
+    elseif ($screen) { [Console]::Clear() }
     if ($interactive) { [Console]::TreatControlCAsInput=$priorCtrlC }
     $now=$clock.ElapsedMilliseconds
     try {
