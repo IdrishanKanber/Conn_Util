@@ -1,6 +1,6 @@
 # Conn Util
 
-Current version **v0.10.0**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
+Current version **v0.10.1**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
 
 Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. By default, no measurement history is saved between runs.
 

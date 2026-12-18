@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bash 3.2+, awk and native ping. All durations on the command line are ms.
 set -u
-release=v0.10.0
+release=v0.10.1
 if [[ ${1:-} == --version ]]; then
     echo "conn-util $release"
     exit 0
@@ -505,18 +505,25 @@ function stats(h,    j,n,i,v,c,d,md,cut,spikes,a,b,e,f,p,live,down,avail,st,loss
         }
     }
     lines=0
+    if(h>1) detail[++lines]=""
     detail[++lines]=sprintf("%s  %s   Last %s ms   Loss %s",ip[h],st,st=="UP"?fmt(last[h]):"-",loss)
-    detail[++lines]=sprintf("Sent ~%d   Received %d   Lost %d   Late %d   Pending ~%d",count[h]+p,n,lost[h,j],late[h],p)
-    detail[++lines]=sprintf("Longest run %d   Local errors %d   TTL changes %s   Payload %s",worst[h],errors[h],lastTTL[h]!=""?ttlChanges[h]+0:"-",payload[h]!=""?payload[h] " B":"-")
-    detail[++lines]=sprintf("Availability %s   Outages %d   Down %.2fs   Longest %.2fs",avail,outages[h],down,live>longest[h]?live:longest[h])
-    detail[++lines]="RTT ms   Min " (n?fmt(rankRTT(h,j,1)):"-") "   Avg " avg "   Median " (n?fmt(md):"-") "   Max " peak
-    detail[++lines]="P95 " p95 "   P99 " p99 "   Max at " (n?iso(peakAt[h]):"-")
-    detail[++lines]="Spikes " (n?spikes+0:"-") "   Threshold " (n?fmt(cut) " ms":"-")
+    detail[++lines]="PACKETS  ---------------------------------------------------------"
+    detail[++lines]=sprintf("  Sent ~%d   Received %d   Lost %d   Late %d   Pending ~%d",count[h]+p,n,lost[h,j],late[h],p)
+    detail[++lines]=sprintf("  Max loss run %d   Local errors %d   TTL changes %s   Payload %s",worst[h],errors[h],lastTTL[h]!=""?ttlChanges[h]+0:"-",payload[h]!=""?payload[h] " B":"-")
+    detail[++lines]="REACHABILITY  ----------------------------------------------------"
+    detail[++lines]=sprintf("  Availability %s   Outages %d   Downtime %.2fs   Longest %.2fs",avail,outages[h],down,live>longest[h]?live:longest[h])
+    detail[++lines]="LATENCY  (ms)  ---------------------------------------------------"
+    detail[++lines]="  Min " (n?fmt(rankRTT(h,j,1)):"-") "   Avg " avg "   Median " (n?fmt(md):"-") "   Max " peak
+    detail[++lines]="  P95 " p95 "   P99 " p99 "   Max at " (n?iso(peakAt[h]):"-")
+    detail[++lines]="  Spikes " (n?spikes+0:"-") "   Threshold " (n?fmt(cut) " ms":"-")
+    detail[++lines]="Jitter ms  |  absolute RTT-IPDV  ---------------------------------"
     c=pairs[h,j]
-    detail[++lines]="Jitter ms   Avg " jit "   Max " (c?fmt(rankRTT(h,"jit",c)):"-") "   P95 " (c?fmt(rankRTT(h,"jit",int((95*c+99)/100))):"-") "   P99 " (c?fmt(rankRTT(h,"jit",int((99*c+99)/100))):"-")
-    detail[++lines]="RTT ms   <30 " distribution(a,n) "   30-79 " distribution(b,n)
-    detail[++lines]="         80-149 " distribution(e,n) "   >=150 " distribution(f,n)
+    detail[++lines]="  Avg " jit "   Max " (c?fmt(rankRTT(h,"jit",c)):"-") "   P95 " (c?fmt(rankRTT(h,"jit",int((95*c+99)/100))):"-") "   P99 " (c?fmt(rankRTT(h,"jit",int((99*c+99)/100))):"-")
+    detail[++lines]="RTT DISTRIBUTION  (ms)  ------------------------------------------"
+    detail[++lines]=sprintf("  <30    %-21s 30-79  %s",distribution(a,n),distribution(b,n))
+    detail[++lines]=sprintf("  80-149 %-21s >=150  %s",distribution(e,n),distribution(f,n))
     if(outages[h]) detail[++lines]="OUTAGE HISTORY   Start UTC / End UTC / Duration"
+    else detail[++lines]="OUTAGE HISTORY   No outages"
 }
 function emit(s) {
     if(txt!="") print s > txt

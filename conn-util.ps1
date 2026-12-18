@@ -15,7 +15,7 @@ param(
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
-$release='v0.10.0'
+$release='v0.10.1'
 if ($Version) { "conn-util $release"; return }
 
 function Get-AddressKey([string]$Text) {
@@ -483,15 +483,20 @@ function Format-SessionReport($now,$cols,$height,[switch]$Full) {
         $size=if ($null -eq $s.Payload) {'-'} else {"$($s.Payload) B"}
         $recent=if ($r.State -eq 'UP') {$s.Last} else {'-'}
         $lines.Add("$($s.Name)  $($r.State)   Last $recent ms   Loss $($r.Loss)")
-        $lines.Add("Sent $($s.Sent)   Received $($s.Windows[-1].Good)   Lost $($r.Lost)   Late $($s.Late)   Pending $($s.Unfinished)")
-        $lines.Add("Longest run $($s.Worst)   Local errors $($s.Errors)   TTL changes $ttl   Payload $size")
-        $lines.Add(('Availability {0}   Outages {1}   Down {2:F2}s   Longest {3:F2}s' -f $r.Availability,$s.Outages,$r.Down,$r.Longest))
-        $lines.Add("RTT ms   Min $($r.Min)   Avg $($r.Avg)   Median $($r.Median)   Max $($r.Max)")
-        $lines.Add("P95 $($r.P95)   P99 $($r.P99)   Max at $($r.PeakAt)")
-        $lines.Add("Spikes $($r.Spikes)   Threshold $($r.Threshold) ms")
-        $lines.Add("Jitter ms   Avg $($r.Jit)   Max $($r.MaxJ)   P95 $($r.J95)   P99 $($r.J99)")
-        $lines.Add("RTT ms   <30 $($r.Bins[0])   30-79 $($r.Bins[1])")
-        $lines.Add("         80-149 $($r.Bins[2])   >=150 $($r.Bins[3])")
+        $lines.Add("PACKETS  ---------------------------------------------------------")
+        $lines.Add("  Sent $($s.Sent)   Received $($s.Windows[-1].Good)   Lost $($r.Lost)   Late $($s.Late)   Pending $($s.Unfinished)")
+        $lines.Add("  Max loss run $($s.Worst)   Local errors $($s.Errors)   TTL changes $ttl   Payload $size")
+        $lines.Add("REACHABILITY  ----------------------------------------------------")
+        $lines.Add(('  Availability {0}   Outages {1}   Downtime {2:F2}s   Longest {3:F2}s' -f $r.Availability,$s.Outages,$r.Down,$r.Longest))
+        $lines.Add("LATENCY  (ms)  ---------------------------------------------------")
+        $lines.Add("  Min $($r.Min)   Avg $($r.Avg)   Median $($r.Median)   Max $($r.Max)")
+        $lines.Add("  P95 $($r.P95)   P99 $($r.P99)   Max at $($r.PeakAt)")
+        $lines.Add("  Spikes $($r.Spikes)   Threshold $($r.Threshold) ms")
+        $lines.Add("Jitter ms  |  absolute RTT-IPDV  ---------------------------------")
+        $lines.Add("  Avg $($r.Jit)   Max $($r.MaxJ)   P95 $($r.J95)   P99 $($r.J99)")
+        $lines.Add("RTT DISTRIBUTION  (ms)  ------------------------------------------")
+        $lines.Add("  <30    $($r.Bins[0].PadRight(21)) 30-79  $($r.Bins[1])")
+        $lines.Add("  80-149 $($r.Bins[2].PadRight(21)) >=150  $($r.Bins[3])")
         if ($s.History.Count) {
             $lines.Add('OUTAGE HISTORY   Start UTC / End UTC / Duration')
             $first=if ($Full) {0} else {[Math]::Max(0,$s.History.Count-[Math]::Min(3,$capacity-$lines.Count))}
@@ -502,6 +507,7 @@ function Format-SessionReport($now,$cols,$height,[switch]$Full) {
                 $lines.Add(('{0}  {1}  {2}  {3:F2}s' -f ($k+1),(Format-Stamp $o.Start),$label,(($end-$o.Start)/1000)))
             }
         }
+        else { $lines.Add('OUTAGE HISTORY   No outages') }
         if ($Full) { $lines.Add('') }
     }
     if ($Full) { return $lines -join [Environment]::NewLine }
