@@ -124,6 +124,9 @@ class PingWindow {
     [double]$Sum
     [double]$Variation
     [double]$Previous
+    [long]$Pairs
+    [bool]$CanPair
+    [Collections.Generic.SortedDictionary[double,long]]$Jitter = [Collections.Generic.SortedDictionary[double,long]]::new()
     [System.Collections.Generic.Queue[object]]$Samples = [System.Collections.Generic.Queue[object]]::new()
     [System.Collections.Generic.Queue[double]]$Replies = [System.Collections.Generic.Queue[double]]::new()
 
@@ -132,9 +135,15 @@ class PingWindow {
         $this.LastAt=$sample.At
         $this.Total++
         if ($this.Span) { $this.Samples.Enqueue($sample) }
-        if ($sample.Rtt -lt 0) { return }
+        if ($sample.Rtt -lt 0) { $this.CanPair=$false; return }
         $this.Frequencies[[double]$sample.Rtt]++
-        if ($this.Good) { $this.Variation += [Math]::Abs($sample.Rtt-$this.Previous) }
+        if ($this.CanPair -and !$sample.BreakPair) {
+            $diff=[Math]::Abs($sample.Rtt-$this.Previous)
+            $this.Variation += $diff
+            $this.Pairs++
+            if (!$this.Span) { $this.Jitter[[double]$diff]++ }
+        }
+        $this.CanPair=$true
         $this.Previous=$sample.Rtt
         $this.Sum+=$sample.Rtt
         $this.Good++
@@ -159,7 +168,11 @@ class PingWindow {
             $this.Frequencies[$key]--
             if (!$this.Frequencies[$key]) { [void]$this.Frequencies.Remove($key) }
             $this.Sum-=$this.Replies.Dequeue()
-            if ($this.Good) { $this.Variation-=[Math]::Abs($this.Replies.Peek()-$old.Rtt) }
+            if (!$this.Total) { $this.CanPair=$false }
+            elseif ($this.Samples.Peek().Rtt -ge 0 -and !$this.Samples.Peek().BreakPair) {
+                $this.Variation-=[Math]::Abs($this.Replies.Peek()-$old.Rtt)
+                $this.Pairs--
+            }
         }
     }
 }
@@ -195,8 +208,8 @@ function Format-Cell($w,$metric,$now) {
         $text='{0,8:F0}' -f $w.Percentile([int]$metric.Substring(1,2))
     } elseif ($metric -in 'MIN','MAX' -and $w.Good) {
         $text='{0,8:F0}' -f $(if ($metric -eq 'MIN') { $w.Percentile(0) } else { $w.Percentile(100) })
-    } elseif ($metric -eq 'JITTER ms' -and $w.Good -ge 2) {
-        $text='{0,8:F2}' -f ($w.Variation/($w.Good-1))
+    } elseif ($metric -eq 'JITTER ms' -and $w.Pairs -gt 0) {
+        $text='{0,8:F2}' -f ($w.Variation/$w.Pairs)
     } else { return '       -' }
     if ($colors -and $color) { return "${esc}[${color}m$text${esc}[0m" }
     return $text
@@ -260,16 +273,45 @@ function Get-Compact([long]$now,[switch]$Final) {
         $entries -join '  '
     }
 }
-function Add-Probe($s,[long]$at,[long]$ms) {
+$csvHeader='Timestamp,Target,Sequence,RTT_ms,IPDV_ms,TTL,Result,LossRun,State,ErrorReason'
+function Open-Export([string]$path) {
+    $full=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    $stream=[IO.File]::Open($full,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try { return [IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false)) }
+    catch { $stream.Dispose(); throw }
+}
+function Format-Stamp($at) {
+    $origin.AddMilliseconds($at).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",[cultureinfo]::InvariantCulture)
+}
+function Write-CsvEvent($s,$seq,$at,$result,$ms,$delta,$ttl,$reason) {
+    if (!$csvWriter) { return }
+    if ($reason) { $reason='"'+$reason.Replace('"','""')+'"' }
+    $csvWriter.WriteLine((@((Format-Stamp $at),$s.Name,$seq,$ms,$delta,$ttl,$result,$s.Run,(Get-State $s),$reason) -join ','))
+}
+
+function Add-Probe($s,[long]$at,[long]$ms,$ttl=$null,$reason='',$seq=$null) {
+    if ($null -eq $seq) { $s.Sequence++; $seq=$s.Sequence }
+    $w=$s.Windows[-1]
+    $delta=$null
+    $gap=$s.Broken -or $seq -ne ($s.PrevSeq+1)
+    $s.PrevSeq=$seq
+    $s.Broken=$false
     $v=-1
     if ($ms -ge 0 -and $ms -lt $TimeoutMs) {
         $v=$ms
+        if (!$gap -and $w.CanPair) { $delta=$ms-$w.Previous }
+        if (!$w.Good -or $ms -gt $s.Peak) { $s.Peak=$ms; $s.PeakAt=$at }
+        if ($null -ne $ttl) {
+            if ($null -ne $s.Ttl -and $s.Ttl -ne $ttl) { $s.Changes++ }
+            $s.Ttl=$ttl
+        }
         $s.Seen=$at+$ms
         if ($s.Offline) { $s.Recovery++ }
         if ($s.Recovery -eq 5) {
             $s.Offline=$false
             $s.Recovery=0
             $duration=$s.Seen-$s.OutageStart
+            $s.History[-1].End=$s.Seen
             $s.Down+=$duration
             $s.Longest=[Math]::Max([long]$s.Longest,$duration)
         }
@@ -282,17 +324,26 @@ function Add-Probe($s,[long]$at,[long]$ms) {
         if (!$s.Offline -and $s.Run -eq 5) {
             $s.Offline=$true
             $s.Outages++
+            $s.History.Add(@{Start=$s.OutageStart;End=$null})
         }
     }
     $s.Last=$v
-    $sample=@{At=$at; Rtt=[double]$v}
+    $sample=@{At=$at; Rtt=[double]$v;BreakPair=$gap}
     foreach ($w in $s.Windows) { $w.Add($sample) }
+    if ($v -ge 0) { Write-CsvEvent $s $seq ($at+$v) OK $v $delta $ttl '' }
+    else {
+        Write-CsvEvent $s $seq ($at+$TimeoutMs) TIMEOUT $null $null $null $reason
+        if ($ms -ge $TimeoutMs) { Write-CsvEvent $s $seq ($at+$ms) LATE $ms $null $ttl '' }
+    }
 }
 function Set-ProbeError($s,[long]$now,[string]$message,[switch]$Permanent) {
     if ($s.Fatal) { return }
     $s.Error=$message -replace '[\x00-\x1f]',' '
     $s.Fatal=[bool]$Permanent
     $s.RetryAt=$now+1000
+    $s.Errors++
+    $s.Broken=$true
+    Write-CsvEvent $s $null $now LOCAL_ERROR $null $null $null $s.Error
 }
 
 function Set-ProbeException($s,[long]$now,[Exception]$exception) {
@@ -311,8 +362,10 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
         if (!$Final -and !$expired -and !$p.Task.IsCompleted) { break }
         $null=$s.Pending.Dequeue()
         try {
+            $ttl=$null
+            $reason=''
             if (!$p.Task.IsCompleted) {
-                if (!$expired) { continue }
+                if (!$expired) { $s.Unfinished++; continue }
                 $ms=-1
             } else {
                 try { $reply=$p.Task.GetAwaiter().GetResult() }
@@ -323,14 +376,18 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
                     Set-ProbeError $s $now $status -Permanent:$permanent
                     continue
                 }
-                $ms=if ($status -eq 'Success') { $reply.RoundtripTime } else { -1 }
+                if ($status -eq 'Success') {
+                    $ms=$reply.RoundtripTime
+                    if ($reply.Options) { $ttl=$reply.Options.Ttl }
+                    if ($null -ne $reply.Buffer) { $s.Payload=$reply.Buffer.Length }
+                } else { $ms=-1; $reason=$status }
             }
             # An older outstanding request cannot clear a more recent send error.
             if (!$s.Fatal -and $p.At -ge $s.RetryAt) {
                 $s.Error=''
                 $s.RetryAt=0
             }
-            Add-Probe $s $p.At $ms
+            Add-Probe $s $p.At $ms $ttl $reason $p.Sequence
         } finally {
             $p.Client.Dispose()
         }
@@ -531,6 +588,8 @@ $states=@(foreach ($target in $Targets) {
     @{
         Name=$target; Address=$address; Pending=[Collections.Generic.Queue[object]]::new()
         Windows=@(foreach ($ms in 60000,300000,900000,3600000,0) { [PingWindow]::new($ms) })
+        Sequence=0; PrevSeq=0; Changes=0; Errors=0; Unfinished=0
+        History=[Collections.Generic.List[object]]::new()
         Sent=0; Late=0; Seen=-1; Outages=0; OutageStart=0; Down=0; Longest=0
         Offline=$false; Recovery=0; Run=0; Worst=0; Last=-1; Error=''; Fatal=$false; RetryAt=0
     }
@@ -588,7 +647,8 @@ try {
                     $at=$clock.ElapsedMilliseconds
                     $task=$client.SendPingAsync($s.Address,$TimeoutMs)
                     $s.Sent++
-                    $s.Pending.Enqueue(@{At=$at; Client=$client; Task=$task})
+                    $s.Sequence++
+                    $s.Pending.Enqueue(@{Sequence=$s.Sequence;At=$at; Client=$client; Task=$task})
                 } catch {
                     if ($client) { $client.Dispose() }
                     Set-ProbeException $s $clock.ElapsedMilliseconds $_.Exception

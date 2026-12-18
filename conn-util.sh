@@ -244,6 +244,10 @@ cleanup() {
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
+    if(csv!="") {
+        print "Timestamp,Target,Sequence,RTT_ms,IPDV_ms,TTL,Result,LossRun,State,ErrorReason" > csv
+        fflush(csv)
+    }
     rows=24; preferred="g"; rangeId=1; split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",glyph," ")
     hosts=split(targets,ip," ")
     interval/=1000; timeout/=1000
@@ -259,12 +263,53 @@ BEGIN {
         red="\033[91m"; cyan="\033[96m"; reset="\033[0m"
     }
 }
+# UTC calendar from Unix days, including on BSD awk without strftime.
+function iso(t,    ms,day,yr,days,m,len,s) {
+    ms=int(t*1000+0.5)
+    day=int(ms/86400000)
+    if(day!=cacheDay || !cacheDate) {
+        cacheDay=day
+        for(yr=1970;;yr++) {
+            days=365+(yr%4==0 && (yr%100!=0 || yr%400==0))
+            if(day<days) break
+            day-=days
+        }
+        for(m=1;m<=12;m++) {
+            len=(m==2?days-337:(m==4 || m==6 || m==9 || m==11)?30:31)
+            if(day<len) break
+            day-=len
+        }
+        cacheDate=sprintf("%04d-%02d-%02d",yr,m,day+1)
+    }
+    s=int(ms/1000)
+    return cacheDate sprintf("T%02d:%02d:%02d.%03dZ",int(s/3600)%24,int(s/60)%60,s%60,ms%1000)
+}
+function stateOf(h) {
+    return error[h]?"ERROR":diagnostic[h]?"WARN":!count[h]?"WAIT":offline[h]?"DOWN":run[h]?"LOSS":"UP"
+}
+function event(h,n,t,result,v,d,ttl,reason) {
+    if(csv=="") return
+    if(reason!="") {
+        gsub(/"/,"\"\"",reason)
+        reason="\"" reason "\""
+    }
+    printf "%s,%s,%s,%s,%s,%s,%s,%d,%s,%s\n",iso(t),ip[h],n,v,d==""?"":sprintf("%.9g",d),ttl,result,run[h],stateOf(h),reason > csv
+    fflush(csv)
+}
+function localError(h,msg) {
+    errors[h]++; broken[h]=1
+    event(h,"",clockNow,"LOCAL_ERROR","","","",msg)
+}
+
 function shade(v) { return v<0 || v>=150 ? red : v>=80 ? orange : v>=30 ? yellow : green }
-function record(h,v,t,    n,j,d,duration) {
+function record(h,v,t,    n,j,d,duration,pair,delta) {
     n=++count[h]
     stamp[h,n]=t
     rtt[h,n]=v
-    if(v>=0) {
+    pair=(v>=0 && prev[h] && prev[h]==n-1 && !broken[h])
+    broken[h]=0
+    delta=pair?v-prior[h]:""
+    if(pair) {
         d=v-prior[h]
         if(d<0) d=-d
         # Store each change on its earlier sample so both ends must be in range.
@@ -275,15 +320,20 @@ function record(h,v,t,    n,j,d,duration) {
         lost[h,j]+=(v<0)
         if(v>=0) {
             # Dense frequency buckets keep percentile work proportional to distinct RTTs.
-            if(hosts<=12 && !frequency[h,j,v]++) {
+            if((hosts<=12 || j==session) && !frequency[h,j,v]++) {
                 bucket[h,j,++distinct[h,j]]=v
                 position[h,j,v]=distinct[h,j]
             }
             sum[h,j]+=v
-            if(prev[h]>removed[h,j]) variation[h,j]+=d
+            if(pair && prev[h]>removed[h,j]) { variation[h,j]+=d; pairs[h,j]++ }
         }
     }
-    if(v>=0) { prior[h]=v; prev[h]=n }
+    if(v>=0) {
+        if(!prev[h] || v>peakRTT[h]) { peakRTT[h]=v; peakAt[h]=t }
+        if(pair) addBucket(h,"jit",sprintf("%.9f",d)+0,1)
+        prior[h]=v; prev[h]=n
+    }
+    signedDelta[h]=delta
     last[h]=v
     # The outage remains active across partial recoveries, even when RUN is zero.
     if(v<0) {
@@ -293,14 +343,14 @@ function record(h,v,t,    n,j,d,duration) {
         if(run[h]>worst[h]) worst[h]=run[h]
         if(!offline[h] && run[h]==5) {
             offline[h]=1
-            outages[h]++
+            outages[h]++; starts[h,outages[h]]=outageStart[h]
         }
     } else {
         run[h]=0
         lastSeen[h]=t+v/1000
         if(offline[h] && ++recovery[h]==5) {
             duration=lastSeen[h]-outageStart[h]
-            downtime[h]+=duration
+            ends[h,outages[h]]=lastSeen[h]; downtime[h]+=duration
             if(duration>longest[h]) longest[h]=duration
             offline[h]=0
             recovery[h]=0
@@ -325,7 +375,7 @@ function expire(h,now,    j,n,v,pos,tail) {
                     delete frequency[h,j,v]
                 }
                 sum[h,j]-=v
-                variation[h,j]-=change[h,n]
+                if((h SUBSEP n) in change) { variation[h,j]-=change[h,n]; pairs[h,j]-- }
             }
             total[h,j]--
             if(j==ranges) { delete stamp[h,n]; delete rtt[h,n]; delete change[h,n] }
@@ -340,6 +390,11 @@ function percent(h,j,    v,c) {
     return c sprintf("%7.2f%%",v) reset
 }
 # Select a weighted rank without a non-portable awk sorting extension.
+function addBucket(h,j,v,num) {
+    if(!frequency[h,j,v]) bucket[h,j,++distinct[h,j]]=v
+    frequency[h,j,v]+=num
+    samples[h,j]+=num
+}
 function rankRTT(h,j,rank,    i,n,v,pivot,below,equal,keep,values,weights) {
     for(i=1;i<=distinct[h,j];i++) {
         v=bucket[h,j,i]
@@ -369,10 +424,10 @@ function cell(h,j,m,    n,v) {
     if(j<session && elapsed<span[j]) return "     ..."
     if(m==1) return percent(h,j)
     n=total[h,j]-lost[h,j]
-    if(n<1 || (m==3 && n<2)) return "       -"
+    if(n<1 || (m==3 && !pairs[h,j])) return "       -"
     if(m==6 || m==7) return sprintf("%8.2f",rankRTT(h,j,m==6?1:n))
     if(m==4 || m==5) return sprintf("%8.2f",rankRTT(h,j,int((n*(m==4?95:99)+99)/100)))
-    v=m==2?sum[h,j]/n:variation[h,j]/(n-1)
+    v=m==2?sum[h,j]/n:variation[h,j]/pairs[h,j]
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
 function compactView(final,    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group,extra) {
@@ -601,13 +656,14 @@ function sequence(h,seq,    n) {
     if(n-high[h]>32768) n-=65536
     return n
 }
-function ingest(h,seq,estimate,rtt,    n,k,j) {
+function ingest(h,seq,estimate,rtt,ttl,reason,    n,k,j) {
     if(!(h in first)) first[h]=high[h]=seq
     n=sequence(h,seq)
     # A late echo can arrive after its loss was finalized. Count it once.
     if(n<first[h]) {
         if(rtt>=0 && ((h SUBSEP seq) in missedSeq) && missedSeq[h,seq]==n) {
             late[h]++
+            event(h,n,estimate+rtt/1000,"LATE",rtt,"",ttl,"")
             delete missedSeq[h,seq]
         }
         return
@@ -622,7 +678,9 @@ function ingest(h,seq,estimate,rtt,    n,k,j) {
     k=h SUBSEP n
     if(k in gap || !(k in sent) || (rtt>=0 && !(k in reply))) sent[k]=estimate
     delete gap[k]
-    if(rtt>=0 && rtt/1000>=timeout) delayed[k]=1
+    if(ttl!="") hop[k]=ttl
+    if(reason!="") why[k]=reason
+    if(rtt>=0 && rtt/1000>=timeout) delayed[k]=rtt
     if(rtt>=0 && rtt/1000<timeout && !(k in reply)) reply[k]=rtt
 }
 function flushhost(h,now,    k,u) {
@@ -634,7 +692,7 @@ function flushhost(h,now,    k,u) {
             if(!error[h] && now<sent[k]+timeout) break
             delete sent[k]
             delete uncertain[u]
-            delete gap[k]
+            delete gap[k]; delete hop[k]; delete why[k]; broken[h]=1
             first[h]++
             continue
         }
@@ -643,8 +701,18 @@ function flushhost(h,now,    k,u) {
             if(k in delayed) late[h]++
             else missedSeq[h,first[h]%65536]=first[h]
         }
-        delete gap[k]; delete delayed[k]; delete uncertain[u]; delete completed[k]
         record(h,(k in reply)?reply[k]:-1,sent[k])
+        if(k in reply) {
+            if(hop[k]!="") {
+                if(lastTTL[h]!="" && lastTTL[h]!=hop[k]) ttlChanges[h]++
+                lastTTL[h]=hop[k]
+            }
+            event(h,first[h],sent[k]+reply[k]/1000,"OK",reply[k],signedDelta[h],hop[k],"")
+        } else {
+            event(h,first[h],sent[k]+timeout,"TIMEOUT","","","",why[k])
+            if(k in delayed) event(h,first[h],sent[k]+delayed[k]/1000,"LATE",delayed[k],"",hop[k],"")
+        }
+        delete gap[k]; delete delayed[k]; delete uncertain[u]; delete completed[k]; delete hop[k]; delete why[k]
         delete reply[k]; delete sent[k]; first[h]++
     }
 }
@@ -696,12 +764,12 @@ $1=="tick" {
     next
 }
 # Continuous adapters use the timestamp of the line, not the next screen tick.
-function sample(h,seq,t,estimate,ms) {
+function sample(h,seq,t,estimate,ms,ttl,reason) {
     seen[h]=t
     if(diagnostic[h]=="no ping output") delete diagnostic[h]
-    ingest(h,seq,estimate,ms)
+    ingest(h,seq,estimate,ms,ttl,reason)
 }
-function parse_stream(h,t,    seq,ms) {
+function parse_stream(h,t,    seq,ms,ttl,i) {
     # Both iputils -O and Darwin report the previous probe at the next send.
     if(NF==7 && $3=="Request" && $4=="timeout" && $5=="for" && $6~/^(icmp_)?seq$/ && $7~/^[0-9]+$/) {
         sample(h,$7+0,t,t-interval,-1)
@@ -711,7 +779,9 @@ function parse_stream(h,t,    seq,ms) {
         seq=substr($0,RSTART+10,RLENGTH-10)+0
         if($3~/^[0-9]+$/ && $4=="bytes" && $5=="from" && match($0,/ time[=<][0-9]+([.][0-9]+)? ms/)) {
             ms=substr($0,RSTART+6)+0
-            sample(h,seq,t,t-ms/1000,ms)
+            for(i=6;i<=NF;i++) if($i~/^(ttl|hlim)=[0-9]+$/) { split($i,fields,"="); ttl=fields[2] }
+            if(ip[h]!~/:/ && $3>=8) payload[h]=$3-8
+            sample(h,seq,t,t-ms/1000,ms,ttl)
             return
         }
         if(NF==7 && $3=="no" && $4=="answer" && $5=="yet" && $6=="for") {
@@ -720,7 +790,7 @@ function parse_stream(h,t,    seq,ms) {
         }
         if($3=="From" && $0~/ (Destination .* Unreachable|Time to live exceeded|Hop limit exceeded|Packet too big|Frag needed)/) {
             # ICMP errors may arrive before a valid echo.
-            sample(h,seq,t,t,-1)
+            sample(h,seq,t,t,-1,"",substr($0,RSTART,RLENGTH))
             return
         }
     }
@@ -738,8 +808,8 @@ $2=="RESULT" {
     completed[$1,sequence($1,$3+0)]=1
     next
 }
-$2=="ping:" || $2=="ping6:" { error[$1]=substr($0,length($1)+2); next }
-$2=="STOP" { if(!error[$1]) error[$1]="ping stopped"; next }
+$2=="ping:" || $2=="ping6:" { error[$1]=substr($0,length($1)+2); localError($1,error[$1]); next }
+$2=="STOP" { if(!error[$1]) { error[$1]="ping stopped"; localError($1,error[$1]) }; next }
 $2~/^PING6?$/ || $3~/^PING6?$/ { next }
 $2~/^\[[0-9]+([.][0-9]+)?\]$/ { parse_stream($1,substr($2,2)+0); next }
 { diagnostic[$1]="unsupported ping output" }
