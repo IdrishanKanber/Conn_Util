@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bash 3.2+, awk and native ping. All durations on the command line are ms.
 set -u
-release=v0.9.1
+release=v0.10.0
 if [[ ${1:-} == --version ]]; then
     echo "conn-util $release"
     exit 0
@@ -10,14 +10,20 @@ export LC_NUMERIC=C LC_MESSAGES=C
 unset LC_ALL
 usage() {
     echo "conn-util $release  (--version)"
-    echo "Usage: $0 [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [-r results.txt] [IP | IPv4-CIDR | IPv4-range ...]"
+    echo "Usage: $0 [--csv PATH] [--report PATH] [-i ms] [-t ms] [-m max_hosts] [-l] [-f hosts.txt] [-r results.txt] [IP | IPv4-CIDR | IPv4-range ...]"
     echo "-m limits the number of monitored hosts (default: unlimited). -l previews the selection without pinging."
 }
 fail() { echo "$*" >&2; exit 2; }
 platform=$(uname -s)
 interval=1000 timeout=1000 limit=0 file='' report='' preview=0 max_expand=65536
-while getopts ':i:t:m:f:r:lh' opt; do
+csvPath='' txtPath=''
+while getopts ':i:t:m:f:r:lh-:' opt; do
     case $opt in
+        -)
+            [[ $OPTARG == csv || $OPTARG == report ]] || fail "Unknown option --$OPTARG"
+            (( OPTIND <= $# )) && [[ -n ${!OPTIND} ]] || fail "Missing --$OPTARG path"
+            if [[ $OPTARG == csv ]]; then csvPath=${!OPTIND}; else txtPath=${!OPTIND}; fi
+            (( OPTIND++ )) ;;
         i) interval=$OPTARG ;;
         t) timeout=$OPTARG ;;
         m) limit=$OPTARG ;;
@@ -215,11 +221,30 @@ tty=0
 [[ -t 1 && ${TERM:-dumb} != dumb ]] && tty=1
 width=100
 pids=()
+csvOut='' txtOut=''
+for path in "$csvPath" "$txtPath"; do
+    [[ ! $path || ( ! -e $path && ! -L $path ) ]] || fail "Output already exists: $path"
+done
+[[ ! $csvPath || $csvPath != "$txtPath" ]] || fail 'Use separate output files'
+# Pass reserved files by descriptor. Never interpolate user paths into awk.
+set -C
+if [[ $csvPath ]]; then
+    exec 5>"$csvPath" || fail "Cannot create $csvPath"
+    csvOut=/dev/fd/5
+fi
+if [[ $txtPath ]]; then
+    if ! exec 6>"$txtPath"; then
+        if [[ $csvPath && ! -s $csvPath ]]; then rm -f -- "$csvPath"; fi
+        fail "Cannot create $txtPath"
+    fi
+    txtOut=/dev/fd/6
+fi
+set +C
 work=$(mktemp -d "${TMPDIR:-/tmp}/conn-util.XXXXXXXX") || fail 'Cannot create temporary directory'
 mkfifo "$work/events" || { rmdir "$work"; fail 'Cannot create event pipe'; }
 cleanup() {
     trap - EXIT
-    trap '' INT TERM HUP
+    trap '' INT TERM HUP PIPE
     if [[ ${terminal_state:-} ]]; then stty "$terminal_state"; fi
     # Queue the snapshot before shutting down workers, which emit STOP on exit.
     if [[ ${summary:-0} == 1 ]]; then
@@ -231,22 +256,29 @@ cleanup() {
         wait "${pids[@]}" 2>/dev/null
     fi
     exec 3>&-
-    wait "$renderer" 2>/dev/null
+    local renderStatus=0
+    wait "$renderer" 2>/dev/null || renderStatus=$?
     rm -f "$work/events" "$work"/probe.*
     rmdir "$work"
+    if (( renderStatus )); then
+        if (( tty )); then printf '\033[0m\033[?25h\033[?1049l'; fi
+        fail "Renderer or export failed"
+    fi
     if (( tty && ! ${summary:-0} )); then printf '\033[0m\033[?25h\033[?1049l'; fi
 }
 
 # One event stream keeps all hosts on the same refresh clock.
 # Bash 3 cannot wait for a process substitution. Use a waitable background job.
 # Keep the output terminal on fd 4 since awk reads events from a pipe.
-(trap '' INT; exec awk $awk_flags -v release="$release" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
+now
+(trap '' INT; exec awk $awk_flags -v startTime="$timestamp" -v csv="$csvOut" -v txt="$txtOut" -v osName="$platform" -v release="$release" -v targets="$*" -v interval="$interval" -v timeout="$timeout" \
     -v width="$width" -v tty="$tty" -v plain="${NO_COLOR:-}" '
 BEGIN {
+    began=startTime+0
     split("ALL UP DOWN WAIT ISSUE",filters," "); filterId=1
     if(csv!="") {
         print "Timestamp,Target,Sequence,RTT_ms,IPDV_ms,TTL,Result,LossRun,State,ErrorReason" > csv
-        fflush(csv)
+        if(fflush(csv)!=0) exit 2
     }
     rows=24; preferred="g"; rangeId=1; split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",glyph," ")
     hosts=split(targets,ip," ")
@@ -289,12 +321,13 @@ function stateOf(h) {
 }
 function event(h,n,t,result,v,d,ttl,reason) {
     if(csv=="") return
+    if(!t) t=startTime
     if(reason!="") {
         gsub(/"/,"\"\"",reason)
         reason="\"" reason "\""
     }
     printf "%s,%s,%s,%s,%s,%s,%s,%d,%s,%s\n",iso(t),ip[h],n,v,d==""?"":sprintf("%.9g",d),ttl,result,run[h],stateOf(h),reason > csv
-    fflush(csv)
+    if(fflush(csv)!=0) exit 2
 }
 function localError(h,msg) {
     errors[h]++; broken[h]=1
@@ -430,6 +463,98 @@ function cell(h,j,m,    n,v) {
     v=m==2?sum[h,j]/n:variation[h,j]/pairs[h,j]
     return (m==2?shade(v):"") sprintf("%8.2f",v>0?v:0) reset
 }
+function median(h,j,n) {
+    return (rankRTT(h,j,int((n+1)/2))+rankRTT(h,j,int((n+2)/2)))/2
+}
+function fmt(x) { return sprintf("%.2f",x) }
+function distribution(n,total) {
+    return sprintf("%d (%s)",n,total?fmt(100*n/total) "%":"-")
+}
+function stats(h,    j,n,i,v,c,d,md,cut,spikes,a,b,e,f,p,live,down,avail,st,loss,jit,avg,peak,p95,p99) {
+    j=session
+    n=total[h,j]-lost[h,j]
+    st=stateOf(h)
+    loss=total[h,j]?fmt(100*lost[h,j]/total[h,j]) "%":"-"
+    p=(h in first)?high[h]-first[h]+1:0
+    live=offline[h]?clockNow-outageStart[h]:0
+    down=downtime[h]+live
+    avail=elapsed>0 && count[h] && !error[h]?fmt(100*(1-(down>elapsed?elapsed:down)/elapsed)) "%":"-"
+    jit=pairs[h,j]?fmt(variation[h,j]/pairs[h,j]):"-"
+    avg=n?fmt(sum[h,j]/n):"-"
+    p95=n?fmt(rankRTT(h,j,int((95*n+99)/100))):"-"
+    p99=n?fmt(rankRTT(h,j,int((99*n+99)/100))):"-"
+    peak=n?fmt(peakRTT[h]):"-"
+    summary=sprintf("%-*s %-5s %8s %9s %8s %9s %9s %8s %9s %8s",namewidth,ip[h],st,loss,avg,jit,p95,p99,avail,peak,lost[h,j]+0)
+    if(hosts>1 && txt=="") return
+    if(n) {
+        md=median(h,j,n)
+        for(i=1;i<=distinct[h,j];i++) {
+            v=bucket[h,j,i]; c=frequency[h,j,v]
+            d=v-md
+            addBucket(h,"mad",d<0?-d:d,c)
+            if(v<30) a+=c
+            else if(v<80) b+=c
+            else if(v<150) e+=c
+            else f+=c
+        }
+        d=3*median(h,"mad",n)
+        cut=md+(d>5?d:5)
+        for(i=1;i<=distinct[h,j];i++) {
+            v=bucket[h,j,i]
+            if(v>cut+1e-9) spikes+=frequency[h,j,v]
+        }
+    }
+    lines=0
+    detail[++lines]=sprintf("%s  %s   Last %s ms   Loss %s",ip[h],st,st=="UP"?fmt(last[h]):"-",loss)
+    detail[++lines]=sprintf("Sent ~%d   Received %d   Lost %d   Late %d   Pending ~%d",count[h]+p,n,lost[h,j],late[h],p)
+    detail[++lines]=sprintf("Longest run %d   Local errors %d   TTL changes %s   Payload %s",worst[h],errors[h],lastTTL[h]!=""?ttlChanges[h]+0:"-",payload[h]!=""?payload[h] " B":"-")
+    detail[++lines]=sprintf("Availability %s   Outages %d   Down %.2fs   Longest %.2fs",avail,outages[h],down,live>longest[h]?live:longest[h])
+    detail[++lines]="RTT ms   Min " (n?fmt(rankRTT(h,j,1)):"-") "   Avg " avg "   Median " (n?fmt(md):"-") "   Max " peak
+    detail[++lines]="P95 " p95 "   P99 " p99 "   Max at " (n?iso(peakAt[h]):"-")
+    detail[++lines]="Spikes " (n?spikes+0:"-") "   Threshold " (n?fmt(cut) " ms":"-")
+    c=pairs[h,j]
+    detail[++lines]="Jitter ms   Avg " jit "   Max " (c?fmt(rankRTT(h,"jit",c)):"-") "   P95 " (c?fmt(rankRTT(h,"jit",int((95*c+99)/100))):"-") "   P99 " (c?fmt(rankRTT(h,"jit",int((99*c+99)/100))):"-")
+    detail[++lines]="RTT ms   <30 " distribution(a,n) "   30-79 " distribution(b,n)
+    detail[++lines]="         80-149 " distribution(e,n) "   >=150 " distribution(f,n)
+    if(outages[h]) detail[++lines]="OUTAGE HISTORY   Start UTC / End UTC / Duration"
+}
+function emit(s) {
+    if(txt!="") print s > txt
+    if(room>0) { print substr(s,1,width-1); room-- }
+}
+function reportSession(    h,i,k,start,end,roomLeft,shown) {
+    if(width<2) width=100
+    room=rows-1
+    emit("CONN UTIL " release "   SESSION REPORT   " osName)
+    emit(sprintf("Duration %02d:%02d:%02d   Interval %g ms   Timeout %g ms",elapsed/3600,elapsed/60%60,elapsed%60,interval*1000,timeout*1000))
+    emit("Started " iso(began) "   Finished " iso(clockNow))
+    roomLeft=room
+    if(hosts>1) {
+        room=0
+        shown=roomLeft-1
+        if(shown<hosts) shown--
+        if(shown<0) shown=0
+        if(roomLeft>1) print substr(sprintf("%-*s %-5s %8s %9s %8s %9s %9s %8s %9s %8s",namewidth,"HOST","STATE","LOSS","AVG","JIT","P95","P99","AVAIL","MAX","LOST"),1,width-1)
+    }
+    for(h=1;h<=hosts;h++) {
+        stats(h)
+        if(hosts>1 && h<=shown) print substr(summary,1,width-1)
+        if(hosts>1 && txt=="") continue
+        for(i=1;i<=lines;i++) emit(detail[i])
+        for(k=1;k<=outages[h];k++) {
+            start=starts[h,k]; end=ends[h,k]
+            roomLeft=room
+            if(k<=outages[h]-3 || k<=outages[h]-room) room=0
+            else roomLeft=-1
+            emit(sprintf("%d  %s  %s  %.2fs",k,iso(start),end?iso(end):"ONGOING",(end?end:clockNow)-start))
+            if(roomLeft>=0) room=roomLeft
+        }
+    }
+    if(hosts>1 && hosts>shown && rows>=5) print substr("+" (hosts-shown) " more targets",1,width-1)
+    if(txt!="" && close(txt)!=0) exit 2
+    if(csv!="" && close(csv)!=0) exit 2
+}
+
 function compactView(final,    across,depth,size,start,r,c,h,state,v,color,lat,entry,head,visible,num,status,tally,group,extra) {
     num=0
     for(h=1;h<=hosts;h++) {
@@ -717,9 +842,9 @@ function flushhost(h,now,    k,u) {
     }
 }
 function advance(h,now) {
+    flushhost(h,now)
     if(!error[h] && now-(seen[h]?seen[h]:began)>interval+timeout+0.5)
         diagnostic[h]="no ping output"
-    flushhost(h,now)
 }
 NF==1 { $1=tolower($1) }
 $1=="c" { if(!paused && !locked) { preferred=preferred=="g"?"c":"g"; page=0 }; next }
@@ -729,15 +854,16 @@ $1~/^[nb]$/ { if(!paused) page+=($1=="n"?1:-1); next }
 $1=="p" { paused=!paused; if(paused) show(); next }
 $1=="q" {
     clockNow=$2
+    if(!began) began=$2
+    if(tty) terminalSize()
     elapsed=began?clockNow-began:0
     for(i=1;i<=hosts;i++) advance(i,clockNow)
     filterId=1
     page=0
-    compactView(1)
     if(tty) printf "\033[0m\033[?25h\033[?1049l"
-    printf "CONN UTIL %s  %gms / %gms  %02d:%02d:%02d\n%s",release,interval*1000,timeout*1000,elapsed/3600,elapsed/60%60,elapsed%60,frame
+    reportSession()
     fflush()
-    next
+    exit
 }
 function terminalSize(    cmd,line,dims) {
     cmd="stty size 2>/dev/null <&4"
@@ -788,7 +914,7 @@ function parse_stream(h,t,    seq,ms,ttl,i) {
             sample(h,seq,t,t-interval,-1)
             return
         }
-        if($3=="From" && $0~/ (Destination .* Unreachable|Time to live exceeded|Hop limit exceeded|Packet too big|Frag needed)/) {
+        if($3=="From" && match($0,/(Destination .* Unreachable|Time to live exceeded|Hop limit exceeded|Packet too big|Frag needed)/)) {
             # ICMP errors may arrive before a valid echo.
             sample(h,seq,t,t,-1,"",substr($0,RSTART,RLENGTH))
             return
@@ -804,7 +930,8 @@ function parse_stream(h,t,    seq,ms,ttl,i) {
     diagnostic[h]="unsupported ping output"
 }
 $2=="RESULT" {
-    sample($1,$3+0,$4+0,$4+0,$5+0)
+    if(ip[$1]!~/:/ && $7+0>=8) payload[$1]=$7-8
+    sample($1,$3+0,$4+0,$4+0,$5+0,($6=="-"?"":$6))
     completed[$1,sequence($1,$3+0)]=1
     next
 }
@@ -817,6 +944,7 @@ $2~/^\[[0-9]+([.][0-9]+)?\]$/ { parse_stream($1,substr($2,2)+0); next }
 renderer=$!
 exec 3> "$work/events"
 trap cleanup EXIT
+trap 'summary=0; exit 1' PIPE
 # Read Ctrl+C as a key so the terminal does not interrupt the renderer or ping workers.
 if [[ -t 0 ]]; then
     terminal_state=$(stty -g) && stty intr undef
@@ -828,12 +956,12 @@ if (( tty )); then printf '\033[?1049h\033[?25l'; fi
 # With a long interval, -O would report a missing probe too late. Use
 # an explicit per-probe deadline and sleep only the remainder of the interval.
 spaced_probes() {
-    local id=$1 ip=$2 cmd=$3 seq=0 child='' start remaining delay line ms reason rc summary_seen
+    local id=$1 ip=$2 cmd=$3 seq=0 child='' start remaining delay line ms reason rc summary_seen ttl bytes
     trap 'if [[ $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 0' TERM INT HUP
     mkfifo "$work/probe.$id" || { printf '%s STOP\n' "$id" >&3; return; }
     while :; do
         seq=$(((seq+1)%65536))
-        ms=-1 reason='' summary_seen=0
+        ms=-1 reason='' summary_seen=0 ttl=- bytes=-
         now; start=$timestamp
         LC_ALL=C "$cmd" -n -c 1 -W "$deadline" "$ip" > "$work/probe.$id" 2>&1 3>&- &
         child=$!
@@ -841,6 +969,8 @@ spaced_probes() {
             if [[ $line == *" bytes from "*" icmp_seq="* &&
                   $line =~ [[:space:]]time[=\<]([0-9]+([.][0-9]+)?)[[:space:]]ms ]]; then
                 ms=${BASH_REMATCH[1]}
+                if [[ $line =~ (ttl|hlim)=([0-9]+) ]]; then ttl=${BASH_REMATCH[2]}; fi
+                if [[ $line =~ ^([0-9]+)[[:space:]]bytes ]]; then bytes=${BASH_REMATCH[1]}; fi
             elif [[ $line == ping:* || $line == ping6:* ]]; then
                 reason=${line#*: }
             # A miss exit code alone can also mean an unsupported option.
@@ -856,7 +986,7 @@ spaced_probes() {
             printf '%s ping: %s\n%s STOP\n' "$id" "${reason:-invalid ping result}" "$id" >&3
             return
         fi
-        printf '%s RESULT %d %s %s\n' "$id" "$seq" "$start" "$ms" >&3
+        printf '%s RESULT %d %s %s %s %s\n' "$id" "$seq" "$start" "$ms" "$ttl" "$bytes" >&3
         now
         remaining=$((interval*1000 - (${timestamp/./} - ${start/./})))
         if (( remaining>0 )); then

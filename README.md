@@ -1,8 +1,8 @@
 # Conn Util
 
-Current version **v0.9.1**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
+Current version **v0.10.0**. Run `./conn-util.sh --version` or `.\conn-util.ps1 -Version` to check your local copy without sending probes.
 
-Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. No measurement history is saved between runs.
+Monitor IP addresses in a terminal with Bash 3.2 or later, Windows PowerShell 5.1 (experimental), or PowerShell 7. By default, no measurement history is saved between runs.
 
 ## Run the Bash version
 
@@ -102,7 +102,7 @@ Put options before addresses. The interval and timeout both default to 1,000 ms 
 - **c** switches between Dashboard and Compact. Dashboard shows up to four targets per page. A panel needs 80 columns and 20 rows. Two columns fit at 161 columns and two rows fit at 37 terminal rows. Pages with two targets stack the plots when there are at least 38 rows and fewer than six columns per row. Short or very wide terminals keep them side by side when space permits. Above 12 targets or below the minimum panel size, only Compact is available.
 - **t** cycles the dashboard graphs through 1 minute (default), 5 minutes, 15 minutes and 1 hour. The table always shows these four windows and the session.
 - **f** cycles through All, Up, Down, Wait and Issue in Compact. Issue includes transient loss, warnings and local errors. Totals cover all targets. Compact shows host, state, last RTT and session loss, adding consecutive misses and time since last reply when space allows. `Never` means no successful reply this session.
-- **p** freezes or resumes the display while monitoring continues. **q** and **Ctrl+C** exit and print a compact summary of all targets using the latest processed measurements. The summary ignores the current page, filter and pause state. Pending probes are not counted as lost.
+- **p** freezes or resumes the display while monitoring continues. **q** and **Ctrl+C** exit and print a session report using the latest processed measurements. The summary ignores the current page, filter and pause state. Pending probes are not counted as lost.
 
 ## Dashboard
 
@@ -116,7 +116,7 @@ After five consecutive misses, the graph is replaced in place with the current o
 
 The header shows current and worst consecutive misses as RUN. Probes counts completed measurements. Lost counts missed probes within each window. Min and Max use successful RTTs.
 
-Each row covers the last 1 minute, 5 minutes, 15 minutes, 1 hour or the entire session. A window shows `...` until its duration has elapsed. A dash means insufficient data. Loss includes only completed probes. Average RTT, jitter and percentiles use successful replies only. Jitter averages the absolute differences between successive successful RTTs.
+Each row covers the last 1 minute, 5 minutes, 15 minutes, 1 hour or the entire session. A window shows `...` until its duration has elapsed. A dash means insufficient data. Loss includes only completed probes. Average RTT, jitter and percentiles use successful replies only. Jitter averages absolute RTT differences for adjacent successful probes within the window. A loss breaks the sequence.
 
 **P95** and **P99** use the nearest rank. Sort the successful RTTs in ascending order and take the value at position `ceil(N × 0.95)` or `ceil(N × 0.99)`, counting from one. With fewer than 100 replies, P99 equals the largest RTT. Session percentiles retain a count per distinct RTT in memory.
 
@@ -132,6 +132,37 @@ The counters next to the graph cover the session for that address.
 | Down / Longest | Total and longest outage in seconds, including any ongoing outage. On the fifth miss, the outage starts retroactively at the first missed probe. It ends when the fifth consecutive successful reply arrives, including recovery time. |
 | Availability | Percentage of elapsed session time outside these outages. This estimates ICMP availability. |
 
+
+## Session reports and CSV
+
+Press **q** or **Ctrl+C** for a one-screen report. A single target gets detailed statistics and up to three recent outages. With several targets the table prioritizes state, loss and latency. If the terminal fills up, the last line counts the remaining targets. Narrow terminals show fewer fields. Use a text report for every target and the full outage history.
+
+Both exports are optional. Choose a new file name for each output. The scripts refuse to overwrite existing files. List-only previews create no files.
+
+```bash
+./conn-util.sh --csv samples.csv --report session.txt 127.0.0.1
+```
+
+```powershell
+.\conn-util.ps1 -Csv samples.csv -Report session.txt 127.0.0.1
+```
+
+The UTF-8 text report is written on exit. The UTF-8 CSV streams during monitoring, including while the screen is paused. It uses commas, decimal points and UTC timestamps. Missing fields are empty. A zero RTT is a valid measurement.
+
+```csv
+Timestamp,Target,Sequence,RTT_ms,IPDV_ms,TTL,Result,LossRun,State,ErrorReason
+2026-12-18T10:00:00.010Z,127.0.0.1,1,10,,64,OK,0,UP,
+2026-12-18T10:00:01.008Z,127.0.0.1,2,8,-2,64,OK,0,UP,
+2026-12-18T10:00:03.000Z,127.0.0.1,3,,,,TIMEOUT,1,LOSS,
+2026-12-18T10:00:03.250Z,127.0.0.1,3,1250,,64,LATE,1,LOSS,
+```
+
+- Group events by target and sequence. Bash extends the native sequence across wraps. PowerShell assigns a sequence per target. Count only OK and TIMEOUT rows for the loss denominator. TIMEOUT includes unsuccessful probes with a network error when available in ErrorReason. LOCAL_ERROR does not count as packet loss.
+- Timestamp is the reply time or timeout deadline. Times can be estimated from ping output or send time plus RTT. Processing in send order can produce timestamps out of order. LATE records an observed late reply for an already lost probe. It does not change RTT statistics or reverse loss. State and LossRun reflect the state when the event was processed.
+- IPDV_ms is current RTT minus previous RTT for adjacent successful probes in send order. Loss or a missing sequence breaks the pair. The dashboard and report use absolute values for jitter. This adapts [RFC 5481 section 4.1](https://www.rfc-editor.org/rfc/rfc5481#section-4.1) to round trips. Jitter percentiles use nearest rank.
+- Spikes are successful RTTs strictly above the session median plus the greater of 5 ms and three median absolute deviations. Even-sized medians average the two middle values. Distribution percentages use successful replies. Max at identifies the first maximum by probe time.
+- TTL changes compare successive available TTLs on successful replies. Payload excludes ICMP headers. A dash indicates unavailable data. Bash estimates sent and pending counts from observed output. Local errors and pending probes stay outside the loss denominator.
+- Outage times are UTC. ONGOING durations end at the snapshot time. Session histograms and outage history use memory proportional to distinct measurements and outage count.
 
 ## Compare with ping and mtr
 

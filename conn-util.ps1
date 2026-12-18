@@ -3,6 +3,8 @@
 [CmdletBinding()]
 param(
     [switch]$Version,
+    [ValidateNotNullOrEmpty()][string]$Csv,
+    [ValidateNotNullOrEmpty()][string]$Report,
     [Alias('i')][ValidateRange(1,2147483647)][int]$IntervalMs=1000,
     [Alias('t')][ValidateRange(1,2147483647)][int]$TimeoutMs=1000,
     [Alias('f')][ValidateNotNullOrEmpty()][string]$Inventory,
@@ -13,7 +15,7 @@ param(
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
-$release='v0.9.1'
+$release='v0.10.0'
 if ($Version) { "conn-util $release"; return }
 
 function Get-AddressKey([string]$Text) {
@@ -378,7 +380,7 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
                 }
                 if ($status -eq 'Success') {
                     $ms=$reply.RoundtripTime
-                    if ($reply.Options) { $ttl=$reply.Options.Ttl }
+                    if ($reply.Options -and $reply.Options.Ttl -gt 0) { $ttl=$reply.Options.Ttl }
                     if ($null -ne $reply.Buffer) { $s.Payload=$reply.Buffer.Length }
                 } else { $ms=-1; $reason=$status }
             }
@@ -392,6 +394,121 @@ function Receive-Probes($s,[long]$now,[switch]$Final) {
             $p.Client.Dispose()
         }
     }
+}
+
+function Get-Rank($hist,$rank) {
+    foreach ($entry in $hist.GetEnumerator()) {
+        $rank-=$entry.Value
+        if ($rank -le 0) { return $entry.Key }
+    }
+}
+function Get-Median($hist,$n) {
+    $lo=Get-Rank $hist ([Math]::Floor(($n+1)/2))
+    $hi=Get-Rank $hist ([Math]::Floor(($n+2)/2))
+    ($lo+$hi)/2
+}
+function Get-SessionStats($s,$now) {
+    $w=$s.Windows[-1]
+    $live=if ($s.Offline) { $now-$s.OutageStart } else { 0 }
+    $down=$s.Down+$live
+    $r=@{
+        State=Get-State $s
+        Lost=$w.Total-$w.Good
+        Down=$down/1000
+        Longest=[Math]::Max([long]$live,[long]$s.Longest)/1000
+        Availability='-'; Loss='-'; Avg='-'; Min='-'; Max='-'; Median='-'; PeakAt='-'
+        P95='-'; P99='-'; Jit='-'; MaxJ='-'; J95='-'; J99='-'
+        Spikes='-'; Threshold='-'; Bins=@('-','-','-','-')
+    }
+    if ($w.Total) {
+        $r.Loss='{0:F2}%' -f (100*$r.Lost/$w.Total)
+        if ($now -gt 0 -and !$s.Error) { $r.Availability='{0:F2}%' -f (100*(1-$down/$now)) }
+    }
+    if ($w.Pairs) {
+        $r.Jit='{0:F2}' -f ($w.Variation/$w.Pairs)
+        $r.MaxJ=Get-Rank $w.Jitter $w.Pairs
+        $r.J95=Get-Rank $w.Jitter ([Math]::Ceiling(.95*$w.Pairs))
+        $r.J99=Get-Rank $w.Jitter ([Math]::Ceiling(.99*$w.Pairs))
+    }
+    if (!$w.Good) { return $r }
+    $r.Avg='{0:F2}' -f ($w.Sum/$w.Good)
+    $r.Min=$w.Percentile(0)
+    $r.Max=$w.Percentile(100)
+    $r.P95=$w.Percentile(95)
+    $r.P99=$w.Percentile(99)
+    $r.PeakAt=Format-Stamp $s.PeakAt
+    $r.Median=Get-Median $w.Frequencies $w.Good
+    $dev=[Collections.Generic.SortedDictionary[double,long]]::new()
+    $bins=@(0,0,0,0)
+    foreach ($entry in $w.Frequencies.GetEnumerator()) {
+        $x=$entry.Key
+        $dev[[Math]::Abs($x-$r.Median)]+=$entry.Value
+        $i=if ($x -lt 30) {0} elseif ($x -lt 80) {1} elseif ($x -lt 150) {2} else {3}
+        $bins[$i]+=$entry.Value
+    }
+    $cut=$r.Median+[Math]::Max(5.0,3.0*(Get-Median $dev $w.Good))
+    $r.Threshold='{0:F2}' -f $cut
+    $r.Spikes=0
+    foreach ($entry in $w.Frequencies.GetEnumerator()) {
+        if ($entry.Key -gt $cut) { $r.Spikes+=$entry.Value }
+    }
+    foreach ($i in 0..3) { $r.Bins[$i]='{0} ({1:F2}%)' -f $bins[$i],(100*$bins[$i]/$w.Good) }
+    $r
+}
+function Format-SessionReport($now,$cols,$height,[switch]$Full) {
+    $capacity=[Math]::Max(0,$height-1)
+    $lines=[Collections.Generic.List[string]]::new()
+    $platform=if ($IsLinux) {'Linux'} elseif ($IsMacOS) {'Darwin'} else {'Windows'}
+    $lines.Add("CONN UTIL $release   SESSION REPORT   $platform")
+    $lines.Add(('Duration {0:00}:{1:00}:{2:00}   Interval {3} ms   Timeout {4} ms' -f [Math]::Floor($now/3600000),[Math]::Floor($now/60000%60),[Math]::Floor($now/1000%60),$IntervalMs,$TimeoutMs))
+    $lines.Add("Started $(Format-Stamp 0)   Finished $(Format-Stamp $now)")
+    $table=!$Full -and $states.Count -gt 1
+    if ($table) {
+        $fmt="{0,-$nameWidth} {1,-5} {2,8} {3,9} {4,8} {5,9} {6,9} {7,8} {8,9} {9,8}"
+        $lines.Add(($fmt -f 'HOST','STATE','LOSS','AVG','JIT','P95','P99','AVAIL','MAX','LOST'))
+    }
+    $left=$states.Count
+    foreach ($s in $states) {
+        if ($table -and $left -gt 1 -and $lines.Count -ge $capacity-1) {
+            $lines.Add("+$left more targets")
+            break
+        }
+        $left--
+        $r=Get-SessionStats $s $now
+        if ($table) {
+            $lines.Add(($fmt -f $s.Name,$r.State,$r.Loss,$r.Avg,$r.Jit,$r.P95,$r.P99,$r.Availability,$r.Max,$r.Lost))
+            continue
+        }
+        $ttl=if ($null -eq $s.Ttl) {'-'} else {$s.Changes}
+        $size=if ($null -eq $s.Payload) {'-'} else {"$($s.Payload) B"}
+        $recent=if ($r.State -eq 'UP') {$s.Last} else {'-'}
+        $lines.Add("$($s.Name)  $($r.State)   Last $recent ms   Loss $($r.Loss)")
+        $lines.Add("Sent $($s.Sent)   Received $($s.Windows[-1].Good)   Lost $($r.Lost)   Late $($s.Late)   Pending $($s.Unfinished)")
+        $lines.Add("Longest run $($s.Worst)   Local errors $($s.Errors)   TTL changes $ttl   Payload $size")
+        $lines.Add(('Availability {0}   Outages {1}   Down {2:F2}s   Longest {3:F2}s' -f $r.Availability,$s.Outages,$r.Down,$r.Longest))
+        $lines.Add("RTT ms   Min $($r.Min)   Avg $($r.Avg)   Median $($r.Median)   Max $($r.Max)")
+        $lines.Add("P95 $($r.P95)   P99 $($r.P99)   Max at $($r.PeakAt)")
+        $lines.Add("Spikes $($r.Spikes)   Threshold $($r.Threshold) ms")
+        $lines.Add("Jitter ms   Avg $($r.Jit)   Max $($r.MaxJ)   P95 $($r.J95)   P99 $($r.J99)")
+        $lines.Add("RTT ms   <30 $($r.Bins[0])   30-79 $($r.Bins[1])")
+        $lines.Add("         80-149 $($r.Bins[2])   >=150 $($r.Bins[3])")
+        if ($s.History.Count) {
+            $lines.Add('OUTAGE HISTORY   Start UTC / End UTC / Duration')
+            $first=if ($Full) {0} else {[Math]::Max(0,$s.History.Count-[Math]::Min(3,$capacity-$lines.Count))}
+            for ($k=$first;$k -lt $s.History.Count;$k++) {
+                $o=$s.History[$k]
+                $end=$o.End
+                if ($null -eq $end) { $end=$now; $label='ONGOING' } else { $label=Format-Stamp $end }
+                $lines.Add(('{0}  {1}  {2}  {3:F2}s' -f ($k+1),(Format-Stamp $o.Start),$label,(($end-$o.Start)/1000)))
+            }
+        }
+        if ($Full) { $lines.Add('') }
+    }
+    if ($Full) { return $lines -join [Environment]::NewLine }
+    $visible=foreach ($line in ($lines | Select-Object -First $capacity)) {
+        $line.Substring(0,[Math]::Min($line.Length,[Math]::Max(0,$cols-1)))
+    }
+    $visible -join [Environment]::NewLine
 }
 
 function Get-BarTint($ms) {
@@ -605,6 +722,24 @@ $paused=$false
 $interactive=![Console]::IsInputRedirected
 if ($interactive) { $priorCtrlC=[Console]::TreatControlCAsInput }
 $frame=$heading=''
+$csvWriter=$reportWriter=$null
+try {
+    if ($Csv) { $csvWriter=Open-Export $Csv }
+    if ($Report) { $reportWriter=Open-Export $Report }
+    if ($csvWriter) {
+        $csvWriter.AutoFlush=$true
+        $csvWriter.WriteLine($csvHeader)
+    }
+} catch {
+    if ($csvWriter) {
+        $csvWriter.Dispose()
+        if (!$reportWriter) { [IO.File]::Delete($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Csv)) }
+    }
+    if ($reportWriter) { $reportWriter.Dispose() }
+    throw
+}
+$origin=[DateTimeOffset]::UtcNow
+$clock.Restart()
 try {
     if ($interactive) { [Console]::TreatControlCAsInput=$true }
     if ($vt) { [Console]::Write("${esc}[?1049h${esc}[?25l") }
@@ -680,8 +815,14 @@ try {
     if ($vt) { [Console]::Write("${esc}[0m${esc}[?25h${esc}[?1049l") }
     if ($interactive) { [Console]::TreatControlCAsInput=$priorCtrlC }
     $now=$clock.ElapsedMilliseconds
-    foreach ($s in $states) { Receive-Probes $s $now -Final }
-    $duration='{0:00}:{1:00}:{2:00}' -f [Math]::Floor($now/3600000),[Math]::Floor($now/60000%60),[Math]::Floor($now/1000%60)
-    [Console]::WriteLine("CONN UTIL $release  ${IntervalMs}ms / ${TimeoutMs}ms  $duration")
-    [Console]::WriteLine((Get-Compact $now -Final) -join "`n")
+    try {
+        foreach ($s in $states) { Receive-Probes $s $now -Final }
+        $cols=if ($screen) { [Console]::WindowWidth } else {100}
+        $height=if ($screen) { [Console]::WindowHeight } else {24}
+        [Console]::WriteLine((Format-SessionReport $now $cols $height))
+        if ($reportWriter) { $reportWriter.WriteLine((Format-SessionReport $now $cols $height -Full)) }
+    } finally {
+        try { if ($csvWriter) { $csvWriter.Dispose() } }
+        finally { if ($reportWriter) { $reportWriter.Dispose() } }
+    }
 }
