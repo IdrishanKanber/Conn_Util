@@ -615,6 +615,14 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         $info[0]="RTT $($labels[$rangeId])   Peak $peak"
         $info[$height-1]=$inset+'         -'+$axis.PadRight($cols-4)+'now'
         $bars=$height-2
+        # Heights are fixed for this panel, in eighths of a cell.
+        $units=[int[]]::new($slots)
+        for ($x=0;$x -lt $slots;$x++) {
+            $v=$bins[$x]
+            if ($v -ge 0) { $units[$x]=[Math]::Floor($v/$scale*$bars*8+0.5) }
+        }
+        $blocks=[string[]]::new(9)
+        for ($i=1;$i -le 8;$i++) { $blocks[$i]=([string]$glyphs[$i]) * $pitch }
         $ticks=[Math]::Ceiling($bars/10)
         for ($r=1;$r -le $bars;$r++) {
             $tint=Get-BarTint ($scale*($r-1)/$bars)
@@ -623,10 +631,10 @@ function Get-Panel($s,$tile,$room,[long]$now) {
             for ($x=$slots-1;$x -ge 0;$x--) {
                 $v=$bins[$x]
                 if ($v -eq -2) { $line+=$blank; continue }
-                $u=if ($v -lt 0) { 8 } else { [Math]::Floor($v/$scale*$bars*8+0.5)-($r-1)*8 }
+                $u=if ($v -lt 0) { 8 } else { $units[$x]-($r-1)*8 }
                 if ($r -eq 1 -and $u -lt 1) { $u=1 }
                 if ($u -le 0) { $line+=$blank; continue }
-                $block=([string]$glyphs[[Math]::Min(8,[int]$u)]) * $pitch
+                $block=$blocks[[Math]::Min(8,[int]$u)]
                 if ($colors) {
                     $color=if ($v -lt 0) { 196 } elseif ($u -le 8) { Get-BarTint $v } else { $tint }
                     $line+="${esc}[38;5;${color}m$block${esc}[0m"

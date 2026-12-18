@@ -630,7 +630,7 @@ function counter(label,value,w,tone) {
     return (tone? tone label reset:label) bold sprintf("%*s",w-length(label),value) reset
 }
 # Chart columns represent equal periods. Any loss takes precedence over the highest RTT.
-function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,state,color,side,sw,left,cols,top,i,x,v,bins,scale,r,line,u,seen,bar,info,step,slots,ticks,axis,fill,pitch,inset,anchor,offset,blank,shadeCode) {
+function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,state,color,side,sw,left,cols,top,i,x,v,bins,scale,r,line,u,seen,bar,info,step,slots,ticks,axis,fill,pitch,inset,anchor,offset,blank,shadeCode,units) {
     margin=(room>=21)
     height=room-7-margin
     sw=int(w/5)
@@ -701,6 +701,11 @@ function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,sta
         }
         scale=top>0?top*1.1:1
         info[1]="RTT " labels[rangeId] "   Peak " (top>=0?sprintf("%.2f ms",top):"-")
+        # Heights are fixed for this panel, in eighths of a cell.
+        for(x in bins) {
+            v=bins[x]
+            if(v>=0) units[x]=int(v/scale*(height-2)*8+0.5)
+        }
         ticks=int((height-2+9)/10)
         for(r=height-2;r>=1;r--) {
             tint=barTint(scale*(r-1)/(height-2))
@@ -708,7 +713,7 @@ function panel(h,w,room,    height,margin,sep,pos,tint,live,down,avail,sends,sta
             for(x=slots-1;x>=0;x--) {
                 if(!(x in bins)) { line=line blank; continue }
                 v=bins[x]
-                u=v<0?8:int(v/scale*(height-2)*8+0.5)-(r-1)*8
+                u=v<0?8:units[x]-(r-1)*8
                 if(r==1 && u<1) u=1
                 fill=blank
                 if(u>0) {
