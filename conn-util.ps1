@@ -613,7 +613,7 @@ function Get-Panel($s,$tile,$room,[long]$now) {
         $scale=if ($top -gt 0) { $top*1.1 } else { 1 }
         $peak=if ($top -ge 0) { '{0:F0} ms' -f $top } else { '-' }
         $info[0]="RTT $($labels[$rangeId])   Peak $peak"
-        $info[$height-1]=$inset+'         -'+$axis.PadRight($cols-4)+'now'
+        $info[$height-1]=$inset+'        -'+$axis.PadRight([Math]::Max(0,$cols-3))+'now'
         $bars=$height-2
         # Heights are fixed for this panel, in eighths of a cell.
         $units=[int[]]::new($slots)
@@ -766,7 +766,8 @@ function Write-Frame([string]$text) {
             $part=$parts[$k]
             $plain=$part -replace '\x1b\[[0-9;]*m',''
             if ($x+$plain.Length -ge $width) {
-                $part=$plain.Substring(0,[Math]::Max(0,$width-$x-1))
+                $keep=[Math]::Max(0,$width-$x-1)
+                if ($plain.Length -gt $keep) { $part=$plain.Substring(0,$keep) }
             }
             if ($whole -or ![string]::Equals($part,$before[$k])) {
                 if ($vt) {
