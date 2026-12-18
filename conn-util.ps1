@@ -743,6 +743,7 @@ function Write-Frame([string]$text) {
     if (!$screen) { [Console]::WriteLine($text); return }
     $lines=$text.Split([char]10)
     $output=[Text.StringBuilder]::new()
+    if (!$vt) { $pendingWrites=[Collections.Generic.List[object]]::new() }
     if ($cache.Width -ne $width -or $cache.Height -ne $rows) {
         $cache.Clear()
         $cache.Width=$width
@@ -772,16 +773,24 @@ function Write-Frame([string]$text) {
                     [void]$output.Append("${esc}[$($i+1);$($x+1)H$part")
                     if ($whole) { [void]$output.Append("${esc}[K") }
                 } else {
-                    [Console]::SetCursorPosition($x,$i)
                     if ($whole) { $part=$part.PadRight($width-1) }
-                    [Console]::Write($part)
+                    $pendingWrites.Add(@($x,$i,$part))
                 }
             }
             $x+=$plain.Length
             if ($x -ge $width-1) { break }
         }
     }
-    if ($output.Length) { [Console]::Write($output.ToString()) }
+    # Present only after every changed row is ready. DEC 2026 terminals
+    # defer painting until the final marker, even if the write is split.
+    if ($vt) {
+        if ($output.Length) { [Console]::Write("${esc}[?2026h$output${esc}[?2026l") }
+    } else {
+        foreach ($op in $pendingWrites) {
+            [Console]::SetCursorPosition($op[0],$op[1])
+            [Console]::Write([string]$op[2])
+        }
+    }
     $cache.Lines=$lines
 }
 
