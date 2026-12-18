@@ -15,7 +15,7 @@ param(
     [string[]]$Targets
 )
 $ErrorActionPreference='Stop'
-$release='v0.10.1'
+$release='v0.11.0'
 if ($Version) { "conn-util $release"; return }
 
 function Get-AddressKey([string]$Text) {
